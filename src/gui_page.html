@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="vls-token" content="__VLS_TOKEN__">
+<title>Verilog Language Server · 配置</title>
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --card: #ffffff;
+    --text: #1f2937;
+    --muted: #5b6577;
+    --border: #d8dee9;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --success-bg: #e7f7ee;
+    --success-text: #14532d;
+    --error-bg: #fdecec;
+    --error-text: #991b1b;
+    --pending-bg: #eef2ff;
+    --pending-text: #3730a3;
+    --warn-bg: #fff7e6;
+    --warn-text: #92400e;
+    --warn-border: #f5c26b;
+    --code-bg: #0f172a;
+    --code-text: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0 0 48px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.55;
+    font-size: 15px;
+  }
+  header {
+    background: #111827;
+    color: #f8fafc;
+    padding: 22px 24px;
+  }
+  header .wrap { max-width: 880px; margin: 0 auto; }
+  header h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: 0.2px; }
+  header .subtitle { margin: 0; color: #cbd5e1; font-size: 13px; }
+  main { max-width: 880px; margin: 22px auto 0; padding: 0 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  h2 { margin: 0 0 12px; font-size: 17px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0 0 10px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 13px; }
+  label { display: block; font-weight: 600; margin: 10px 0 5px; }
+  label.checkbox-label { display: flex; align-items: center; gap: 8px; font-weight: 500; margin: 8px 0; cursor: pointer; }
+  input[type="number"], input[type="text"], select, textarea {
+    font: inherit;
+    color: inherit;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  input[type="number"] { width: 110px; }
+  input[type="text"], select { width: 100%; max-width: 360px; }
+  input[type="number"]:focus, input[type="text"]:focus, select:focus, textarea:focus {
+    outline: 2px solid rgba(37, 99, 235, 0.28);
+    border-color: var(--accent);
+  }
+  textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 13px; line-height: 1.5; }
+  .note {
+    margin: 10px 0 0;
+    padding: 9px 12px;
+    background: #f8fafc;
+    border-left: 3px solid var(--accent);
+    border-radius: 4px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .note code { background: rgba(100, 116, 139, 0.14); padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+  .hidden { display: none !important; }
+  .warning {
+    margin: 10px 0;
+    padding: 10px 12px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px solid var(--warn-border);
+    border-radius: 6px;
+    font-size: 13px;
+    word-break: break-word;
+  }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button {
+    font: inherit;
+    font-weight: 600;
+    border: 0;
+    border-radius: 7px;
+    padding: 9px 18px;
+    cursor: pointer;
+    background: var(--accent);
+    color: #ffffff;
+  }
+  button:hover { background: var(--accent-hover); }
+  button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+  button.secondary { background: #e5e7eb; color: #111827; }
+  button.secondary:hover { background: #d1d5db; }
+  .feedback {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 7px;
+    font-size: 14px;
+    width: 100%;
+    word-break: break-word;
+  }
+  .feedback.success { background: var(--success-bg); color: var(--success-text); }
+  .feedback.error { background: var(--error-bg); color: var(--error-text); }
+  .feedback.pending { background: var(--pending-bg); color: var(--pending-text); }
+  .preview-controls { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 12px; align-items: center; margin-bottom: 6px; }
+  .preview-controls label { margin: 0; font-weight: 500; }
+  .preview-controls input, .preview-controls select { max-width: 100%; }
+  .preview-result { margin-top: 12px; }
+  .preview-header { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-weight: 600; }
+  .badge {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #e5e7eb;
+    color: #374151;
+  }
+  .badge[data-status="formatted"] { background: var(--success-bg); color: var(--success-text); }
+  .badge[data-status="unchanged"] { background: var(--pending-bg); color: var(--pending-text); }
+  .badge[data-status="aborted"] { background: var(--warn-bg); color: var(--warn-text); }
+  .badge[data-status="error"] { background: var(--error-bg); color: var(--error-text); }
+  .preview-output {
+    margin: 0;
+    padding: 12px;
+    min-height: 140px;
+    max-height: 420px;
+    overflow: auto;
+    background: var(--code-bg);
+    color: var(--code-text);
+    border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre;
+    tab-size: 4;
+  }
+  .preview-output[data-aborted="true"] { border: 1px solid var(--warn-border); }
+  @media (max-width: 640px) {
+    .preview-controls { grid-template-columns: 1fr; }
+    dl { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Verilog Language Server 配置面板</h1>
+    <p class="subtitle">本地配置 GUI · 仅绑定 127.0.0.1 · 保存后 LSP 下一请求即时生效 · 断网可用</p>
+  </div>
+</header>
+<main>
+  <section class="card" aria-labelledby="status-title">
+    <h2 id="status-title">配置文件状态</h2>
+    <dl>
+      <dt>配置文件路径</dt>
+      <dd id="config-path">加载中…</dd>
+      <dt>持久化状态</dt>
+      <dd id="persisted-status">加载中…</dd>
+    </dl>
+    <div id="warning-banner" class="warning hidden" role="alert"></div>
+    <p class="note">
+      <strong>优先级说明：</strong>点击“保存配置”会把当前完整配置写入上述配置文件；其中
+      <code>format.indentWidth</code> 与 <code>format.useTabs</code> 将覆盖编辑器传入的缩进设置
+      （优先级高于 <code>initializationOptions</code> 与 LSP 请求的 <code>FormattingOptions</code>，即使只修改了功能开关）。
+      点击“恢复默认”会删除该配置文件，并立即退回到编辑器配置优先级。所有写操作均经本地随机令牌保护。
+    </p>
+  </section>
+
+  <section class="card" aria-labelledby="format-title">
+    <h2 id="format-title">格式化设置</h2>
+    <label for="indent-width">缩进宽度（indentWidth，范围 1–8）</label>
+    <input id="indent-width" name="indentWidth" type="number" min="1" max="8" step="1" value="4" inputmode="numeric">
+    <label class="checkbox-label" for="use-tabs">
+      <input id="use-tabs" name="useTabs" type="checkbox">
+      使用 Tab 缩进（useTabs）
+    </label>
+  </section>
+
+  <section class="card" aria-labelledby="features-title">
+    <h2 id="features-title">语言功能开关</h2>
+    <label class="checkbox-label" for="feature-semantic-tokens">
+      <input id="feature-semantic-tokens" name="semanticTokens" type="checkbox" checked>
+      语义高亮（semanticTokens）
+    </label>
+    <label class="checkbox-label" for="feature-completion">
+      <input id="feature-completion" name="completion" type="checkbox" checked>
+      关键字补全（completion）
+    </label>
+    <label class="checkbox-label" for="feature-formatting">
+      <input id="feature-formatting" name="formatting" type="checkbox" checked>
+      代码格式化（formatting）
+    </label>
+  </section>
+
+  <section class="card" aria-labelledby="dialect-title">
+    <h2 id="dialect-title">方言模式</h2>
+    <label for="dialect-mode">方言模式（dialect.mode）</label>
+    <select id="dialect-mode" name="dialect">
+      <option value="auto">auto（按 languageId 与文件扩展名自动识别）</option>
+      <option value="verilog">verilog（强制 Verilog-2005）</option>
+      <option value="systemverilog">systemverilog（强制 SystemVerilog-2017）</option>
+    </select>
+    <p class="note">
+      强制方言对已打开的文档立即生效（无需重新打开文档或重启 LSP），切回 <code>auto</code> 后恢复自动识别。
+      可用于编辑器将 <code>.v</code> 统一标为 <code>systemverilog</code> 等场景（此时选择 <code>verilog</code>）。
+    </p>
+  </section>
+
+  <section class="card" aria-labelledby="actions-title">
+    <h2 id="actions-title">保存与重置</h2>
+    <div class="actions">
+      <button id="save-btn" type="button">保存配置</button>
+      <button id="reset-btn" type="button" class="secondary">恢复默认</button>
+    </div>
+    <div id="feedback" class="feedback hidden" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="card" aria-labelledby="preview-title">
+    <h2 id="preview-title">实时格式化预览</h2>
+    <div class="preview-controls">
+      <label for="preview-filename">文件名（filename）</label>
+      <input id="preview-filename" name="filename" type="text" value="preview.sv" spellcheck="false">
+      <label for="preview-language-id">语言语境（languageId）</label>
+      <select id="preview-language-id" name="languageId">
+        <option value="">（按文件扩展名自动判断）</option>
+        <option value="verilog">verilog</option>
+        <option value="systemverilog">systemverilog</option>
+      </select>
+    </div>
+    <label for="preview-code">Verilog / SystemVerilog 代码</label>
+    <textarea id="preview-code" name="code" rows="12" spellcheck="false">module counter;
+always @(posedge clk) begin
+if (rst) begin
+q <= 0;
+end else begin
+q <= q + 1;
+end
+end
+endmodule
+</textarea>
+    <div class="preview-result">
+      <div class="preview-header">
+        <span>格式化结果</span>
+        <span id="preview-status" class="badge" data-status="idle">等待预览</span>
+      </div>
+      <pre id="preview-output" class="preview-output" data-aborted="false" aria-live="polite"></pre>
+    </div>
+    <p class="note">
+      修改代码、文件名、语言语境或上方任意格式化/方言设置都会实时调用本地预览接口（不写盘）。
+      三态：
+      <span class="badge" data-status="formatted">已格式化 (formatted)</span>
+      <span class="badge" data-status="unchanged">无需变更 (unchanged)</span>
+      <span class="badge" data-status="aborted">安全跳过 (aborted)</span>。
+      当 <code>dialect.mode</code> 为 <code>auto</code> 时，按语言语境与文件名确定方言（默认 <code>preview.sv</code> 为 SystemVerilog）。
+    </p>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN_META = document.querySelector('meta[name="vls-token"]');
+  var TOKEN = TOKEN_META ? TOKEN_META.getAttribute('content') : '';
+  var previewSeq = 0;
+  var previewController = null;
+
+  function el(id) { return document.getElementById(id); }
+
+  function setFeedback(message, kind) {
+    var node = el('feedback');
+    node.textContent = message;
+    node.className = 'feedback ' + kind;
+    node.classList.remove('hidden');
+  }
+
+  function setWarning(warning) {
+    var node = el('warning-banner');
+    if (warning) {
+      node.textContent = '⚠ 配置告警：' + warning;
+      node.classList.remove('hidden');
+    } else {
+      node.textContent = '';
+      node.classList.add('hidden');
+    }
+  }
+
+  function setPreviewStatus(status) {
+    var labels = {
+      formatted: '已格式化 (formatted)',
+      unchanged: '无需变更 (unchanged)',
+      aborted: '安全跳过 (aborted)',
+      error: '预览失败 (error)',
+      idle: '等待预览'
+    };
+    var badge = el('preview-status');
+    badge.setAttribute('data-status', status);
+    badge.textContent = labels[status] || status;
+  }
+
+  function applyConfigResponse(data) {
+    if (!data || typeof data !== 'object') { return; }
+    if (typeof data.configPath === 'string') {
+      el('config-path').textContent = data.configPath;
+    }
+    if (typeof data.persisted === 'boolean') {
+      el('persisted-status').textContent = data.persisted
+        ? '已持久化（配置文件存在）'
+        : '未持久化（使用默认值 / 编辑器配置优先级）';
+    }
+    if (Object.prototype.hasOwnProperty.call(data, 'warning')) {
+      setWarning(data.warning);
+    }
+    var config = data.config;
+    if (config && typeof config === 'object') {
+      if (config.format && typeof config.format === 'object') {
+        if (typeof config.format.indentWidth === 'number') {
+          el('indent-width').value = String(config.format.indentWidth);
+        }
+        el('use-tabs').checked = !!config.format.useTabs;
+      }
+      if (config.features && typeof config.features === 'object') {
+        el('feature-semantic-tokens').checked = !!config.features.semanticTokens;
+        el('feature-completion').checked = !!config.features.completion;
+        el('feature-formatting').checked = !!config.features.formatting;
+      }
+      if (config.dialect && typeof config.dialect === 'object' && typeof config.dialect.mode === 'string') {
+        el('dialect-mode').value = config.dialect.mode;
+      }
+    }
+  }
+
+  function readIndentWidth() {
+    var raw = String(el('indent-width').value).trim();
+    if (raw === '') { return null; }
+    var num = Number(raw);
+    if (!isFinite(num)) { return raw; }
+    return num;
+  }
+
+  function collectConfig() {
+    return {
+      format: {
+        indentWidth: readIndentWidth(),
+        useTabs: !!el('use-tabs').checked
+      },
+      features: {
+        semanticTokens: !!el('feature-semantic-tokens').checked,
+        completion: !!el('feature-completion').checked,
+        formatting: !!el('feature-formatting').checked
+      },
+      dialect: {
+        mode: String(el('dialect-mode').value)
+      }
+    };
+  }
+
+  function errorText(data, status) {
+    if (data && typeof data.error === 'string' && data.error) {
+      if (Array.isArray(data.fields) && data.fields.length > 0) {
+        return data.error + '（字段: ' + data.fields.join(', ') + '）';
+      }
+      return data.error;
+    }
+    return 'HTTP ' + status;
+  }
+
+  function loadConfig() {
+    fetch('/api/config', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) { throw new Error(errorText(data, res.status)); }
+        applyConfigResponse(data);
+      });
+    }).catch(function (err) {
+      setFeedback('加载配置失败：' + (err && err.message ? err.message : String(err)), 'error');
+    }).then(function () {
+      refreshPreview();
+    });
+  }
+
+  function saveConfig() {
+    var payload = collectConfig();
+    setFeedback('正在保存配置…', 'pending');
+    fetch('/api/config', {
+      method: 'PUT',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-Vls-Token': TOKEN
+      },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          setFeedback('保存失败：' + errorText(data, res.status), 'error');
+          return;
+        }
+        applyConfigResponse(data);
+        setFeedback('配置已保存到 ' + (data.configPath || '配置文件') + '，LSP 下一请求即时生效。', 'success');
+        refreshPreview();
+      });
+    }).catch(function (err) {
+      setFeedback('保存失败：' + (err && err.message ? err.message : String(err)), 'error');
+    });
+  }
+
+  function resetConfig() {
+    setFeedback('正在恢复默认配置…', 'pending');
+    fetch('/api/config/reset', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Accept': 'application/json',
+        'X-Vls-Token': TOKEN
+      }
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          setFeedback('恢复默认失败：' + errorText(data, res.status), 'error');
+          return;
+        }
+        applyConfigResponse(data);
+        setFeedback('已恢复默认配置（持久化配置文件已删除），编辑器配置优先级已恢复。', 'success');
+        refreshPreview();
+      });
+    }).catch(function (err) {
+      setFeedback('恢复默认失败：' + (err && err.message ? err.message : String(err)), 'error');
+    });
+  }
+
+  function refreshPreview() {
+    var seq = ++previewSeq;
+    if (previewController) {
+      try { previewController.abort(); } catch (_) { /* ignore */ }
+    }
+    previewController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var payload = {
+      code: String(el('preview-code').value),
+      format: {
+        indentWidth: readIndentWidth(),
+        useTabs: !!el('use-tabs').checked
+      },
+      dialect: { mode: String(el('dialect-mode').value) },
+      filename: String(el('preview-filename').value),
+      languageId: String(el('preview-language-id').value)
+    };
+    var options = {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    };
+    if (previewController) { options.signal = previewController.signal; }
+    fetch('/api/preview', options).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (seq !== previewSeq) { return; }
+        if (!res.ok) {
+          setPreviewStatus('error');
+          el('preview-output').setAttribute('data-aborted', 'false');
+          el('preview-output').textContent = '预览失败：' + errorText(data, res.status);
+          return;
+        }
+        setPreviewStatus(String(data.status));
+        el('preview-output').setAttribute('data-changed', String(!!data.changed));
+        el('preview-output').setAttribute('data-aborted', String(!!data.aborted));
+        el('preview-output').textContent = typeof data.formatted === 'string' ? data.formatted : '';
+      });
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') { return; }
+      if (seq !== previewSeq) { return; }
+      setPreviewStatus('error');
+      el('preview-output').setAttribute('data-aborted', 'false');
+      el('preview-output').textContent = '预览失败：' + (err && err.message ? err.message : String(err));
+    });
+  }
+
+  function bindInput(id, eventName, handler) {
+    var node = el(id);
+    if (node) { node.addEventListener(eventName, handler); }
+  }
+
+  el('save-btn').addEventListener('click', saveConfig);
+  el('reset-btn').addEventListener('click', resetConfig);
+
+  bindInput('preview-code', 'input', refreshPreview);
+  bindInput('preview-filename', 'input', refreshPreview);
+  bindInput('preview-language-id', 'change', refreshPreview);
+  bindInput('indent-width', 'input', refreshPreview);
+  bindInput('use-tabs', 'change', refreshPreview);
+  bindInput('dialect-mode', 'change', refreshPreview);
+
+  loadConfig();
+})();
+</script>
+</body>
+</html>

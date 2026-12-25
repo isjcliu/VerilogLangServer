@@ -1,0 +1,8 @@
+/target
+/.fleet
+Cargo.lock.bak
+# Local/temporary configuration and tooling artifacts
+tmp-config.json
+*.tmp
+*.tmp.*
+*.tmp-*
