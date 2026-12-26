@@ -178,8 +178,9 @@ fn ident_bounds_around(text: &str, cursor: usize) -> (usize, usize) {
 fn has_protected_token(text: &str, dialect: Dialect, cursor: usize) -> bool {
     let raw = lex(text, dialect);
     for tok in &raw {
-        if cursor >= tok.start && cursor <= tok.end {
-            if matches!(
+        if cursor >= tok.start
+            && cursor <= tok.end
+            && matches!(
                 tok.kind,
                 TokenKind::LineComment
                     | TokenKind::BlockComment { .. }
@@ -187,9 +188,9 @@ fn has_protected_token(text: &str, dialect: Dialect, cursor: usize) -> bool {
                     | TokenKind::DirectiveLine
                     | TokenKind::EscapedIdentifier
                     | TokenKind::SystemIdentifier
-            ) {
-                return true;
-            }
+            )
+        {
+            return true;
         }
     }
     let sig = make_sig_tokens(text, dialect);
@@ -402,16 +403,26 @@ enum ParenKind {
     Other,
 }
 
-fn port_completion(
-    text: &str,
+struct PortCompletionPos {
     cursor: usize,
     dot: usize,
     frag_start: usize,
     frag_end: usize,
+}
+
+fn port_completion(
+    text: &str,
+    pos: PortCompletionPos,
     dialect: Dialect,
     line_index: &LineIndex,
     ctx: &WorkspaceCompletionContext<'_>,
 ) -> Option<Vec<CompletionItem>> {
+    let PortCompletionPos {
+        cursor,
+        dot,
+        frag_start,
+        frag_end,
+    } = pos;
     let toks = make_sig_tokens(text, dialect);
     let dot_idx = toks.iter().position(|t| t.start == dot && t.text == ".")?;
     if dot_idx == 0 {
@@ -470,13 +481,14 @@ fn port_completion(
         match t {
             "(" | "[" | "{" => nested += 1,
             ")" | "]" | "}" => nested = (nested - 1).max(0),
-            "." if nested == 0 => {
-                if i + 1 < close_idx && toks[i + 1].kind == TokenKind::Identifier {
-                    if toks[i].start != dot {
-                        connected.insert(toks[i + 1].text.to_string());
-                    }
-                    i += 1;
+            "." if nested == 0
+                && i + 1 < close_idx
+                && toks[i + 1].kind == TokenKind::Identifier =>
+            {
+                if toks[i].start != dot {
+                    connected.insert(toks[i + 1].text.to_string());
                 }
+                i += 1;
             }
             _ => {}
         }
@@ -738,10 +750,12 @@ pub fn complete_with_workspace(
     if let Some((dot, frag_start, frag_end)) = dot_fragment_at(text, cursor) {
         return Ok(port_completion(
             text,
-            cursor,
-            dot,
-            frag_start,
-            frag_end,
+            PortCompletionPos {
+                cursor,
+                dot,
+                frag_start,
+                frag_end,
+            },
             dialect,
             &line_index,
             ctx,

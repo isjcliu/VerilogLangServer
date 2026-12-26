@@ -629,8 +629,7 @@ fn collect_typedefs(
         let mut db = 0i32;
         let mut dc = 0i32;
         let mut last_name = None;
-        for k in (i + 1)..search_end {
-            let tok = &toks[k];
+        for (k, tok) in toks.iter().enumerate().take(search_end).skip(i + 1) {
             if dp == 0 && db == 0 && dc == 0 && is_name_token(tok) {
                 last_name = Some(k);
             }
@@ -754,14 +753,13 @@ fn collect_procs(
         let body_search_end = end_inclusive.unwrap_or(n);
         let mut name_idx = None;
         let mut k = i + 1;
-        while k + 1 <= body_search_end && k < n {
-            if is_name_token(&toks[k]) {
-                if k + 1 < end_exclusive
-                    && matches!(toks[k + 1].text, "(" | ";")
-                {
-                    name_idx = Some(k);
-                    break;
-                }
+        while k < body_search_end && k < n {
+            if is_name_token(&toks[k])
+                && k + 1 < end_exclusive
+                && matches!(toks[k + 1].text, "(" | ";")
+            {
+                name_idx = Some(k);
+                break;
             }
             k += 1;
         }
@@ -975,9 +973,7 @@ impl InstanceContextScanner {
                     return context;
                 }
             }
-            if text == ";" || text == "," {
-                self.pending = PendingInstance::None;
-            } else if is_keyword {
+            if text == ";" || text == "," || is_keyword {
                 self.pending = PendingInstance::None;
             } else if is_ident {
                 if !self.prev_hash {
@@ -1022,16 +1018,17 @@ pub fn semantic_tokens_full_enhanced(text: &str, dialect: Dialect) -> SemanticTo
     for tok in &toks {
         if tok.kind == TokenKind::DirectiveLine {
             spans.extend(scan_directive_macros(text, tok.start, tok.end));
-        } else if tok.kind == TokenKind::MacroName {
-            if tok.text.starts_with('`') && tok.text.len() > 1 {
-                let name = &tok.text[1..];
-                if !name.is_empty() && !is_standard_compiler_directive(name) {
-                    spans.push(SemanticSpan {
-                        start: tok.start + 1,
-                        end: tok.end,
-                        class: TokenClass::Macro,
-                    });
-                }
+        } else if tok.kind == TokenKind::MacroName
+            && tok.text.starts_with('`')
+            && tok.text.len() > 1
+        {
+            let name = &tok.text[1..];
+            if !name.is_empty() && !is_standard_compiler_directive(name) {
+                spans.push(SemanticSpan {
+                    start: tok.start + 1,
+                    end: tok.end,
+                    class: TokenClass::Macro,
+                });
             }
         }
     }
@@ -1134,9 +1131,9 @@ pub fn semantic_tokens_full_enhanced(text: &str, dialect: Dialect) -> SemanticTo
     }
 
     // Lightweight scope symbol collection for modules/interfaces/packages.
-    for sid in 0..scopes.len() {
-        let scope_start = scopes[sid].start_idx;
-        let scope_end = scopes[sid].end_exclusive.min(n);
+    for (sid, scope) in scopes.iter_mut().enumerate() {
+        let scope_start = scope.start_idx;
+        let scope_end = scope.end_exclusive.min(n);
         let mut idx = scope_start;
         while idx < scope_end {
             if token_scope[idx] != Some(sid) || is_proc_token[idx] || in_typedef[idx] {
@@ -1158,7 +1155,7 @@ pub fn semantic_tokens_full_enhanced(text: &str, dialect: Dialect) -> SemanticTo
                 for ni in names {
                     let name = toks[ni].text.to_string();
                     if token_scope[ni] == Some(sid) {
-                        scopes[sid].ports.insert(name);
+                        scope.ports.insert(name);
                         set_best(&mut decl_class, ni, TokenClass::Property);
                     }
                 }
@@ -1175,7 +1172,7 @@ pub fn semantic_tokens_full_enhanced(text: &str, dialect: Dialect) -> SemanticTo
                 for ni in names {
                     let name = toks[ni].text.to_string();
                     if token_scope[ni] == Some(sid) {
-                        scopes[sid].params.insert(name);
+                        scope.params.insert(name);
                         set_best(&mut decl_class, ni, TokenClass::Parameter);
                     }
                 }
@@ -1202,7 +1199,7 @@ pub fn semantic_tokens_full_enhanced(text: &str, dialect: Dialect) -> SemanticTo
                 for ni in names {
                     let name = toks[ni].text.to_string();
                     if token_scope[ni] == Some(sid) {
-                        scopes[sid].vars.insert(name);
+                        scope.vars.insert(name);
                         set_best(&mut decl_class, ni, TokenClass::Variable);
                     }
                 }

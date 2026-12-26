@@ -246,7 +246,7 @@ fn module_decl_at(doc: &NavDoc, pos: usize) -> Option<&NavDecl> {
     })
 }
 
-fn module_def_at<'a>(defs: &'a [ModuleDefinition], pos: usize) -> Option<&'a ModuleDefinition> {
+fn module_def_at(defs: &[ModuleDefinition], pos: usize) -> Option<&ModuleDefinition> {
     defs.iter()
         .find(|d| d.module_range.0 <= pos && pos <= d.module_range.1)
 }
@@ -521,11 +521,13 @@ fn collect_plan(
                 let defs = all_doc_defs(d);
                 for occ in &d.occs {
                     if let OccTarget::Module { name: n } = &occ.target {
-                        if n == &name {
-                            if matches!(module_def_at(&defs, occ.range.0), Some(def) if def.has_conditional)
-                            {
-                                return Err(());
-                            }
+                        if n == &name
+                            && matches!(
+                                module_def_at(&defs, occ.range.0),
+                                Some(def) if def.has_conditional
+                            )
+                        {
+                            return Err(());
                         }
                     }
                 }
@@ -1276,7 +1278,7 @@ fn build_rename_edit(
     sites: &[RenameSite],
     new_name: &str,
 ) -> WorkspaceEdit {
-    let mut changes: HashMap<lsp_types::Uri, Vec<TextEdit>> = HashMap::new();
+    let mut changes: Vec<(lsp_types::Uri, Vec<TextEdit>)> = Vec::new();
     for site in sites {
         let Some(doc) = nav.doc(&site.key) else {
             continue;
@@ -1296,15 +1298,22 @@ fn build_rename_edit(
             li.byte_to_position(&doc.text, site.end),
         );
         let uri = key_to_uri(&site.key);
-        changes.entry(uri).or_default().push(TextEdit {
+        let edit = TextEdit {
             range,
             new_text: replacement,
-        });
+        };
+        if let Some((_, edits)) = changes
+            .iter_mut()
+            .find(|(existing, _)| existing.as_str() == uri.as_str())
+        {
+            edits.push(edit);
+        } else {
+            changes.push((uri, vec![edit]));
+        }
     }
-    let mut out: Vec<(lsp_types::Uri, Vec<TextEdit>)> = changes.into_iter().collect();
-    out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    changes.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     WorkspaceEdit {
-        changes: Some(out.into_iter().collect()),
+        changes: Some(changes.into_iter().collect()),
         ..Default::default()
     }
 }
@@ -1327,10 +1336,9 @@ pub fn prepare_rename(
     if matches!(
         resolve_target_at(nav, doc, offset),
         Some((QueryTarget::Macro { .. }, _))
-    ) {
-        if doc.text.as_bytes().get(range_bytes.0) == Some(&b'`') {
-            range_bytes.0 += 1;
-        }
+    ) && doc.text.as_bytes().get(range_bytes.0) == Some(&b'`')
+    {
+        range_bytes.0 += 1;
     }
     let placeholder = doc
         .text
@@ -1554,10 +1562,8 @@ fn workspace_edit_for(key: &str, mut edits: Vec<TextEdit>) -> WorkspaceEdit {
                 b.range.end.character,
             ))
     });
-    let mut changes = HashMap::new();
-    changes.insert(key_to_uri(key), edits);
     WorkspaceEdit {
-        changes: Some(changes),
+        changes: Some(std::iter::once((key_to_uri(key), edits)).collect()),
         ..Default::default()
     }
 }
@@ -1784,22 +1790,31 @@ fn append_named_connections(
     true
 }
 
+struct MissingPortCtx<'a, 'b> {
+    doc: &'a NavDoc,
+    module_analysis: &'a crate::parser::ModuleAnalysis,
+    defs: &'a [ModuleDefinition],
+    toks: &'a [crate::parser::SigToken<'b>],
+    trusted: &'a HashMap<String, ModuleSignature>,
+    lsp_diags: &'a [Diagnostic],
+    line_index: &'a LineIndex,
+}
+
 fn missing_port_action(
-    doc: &NavDoc,
-    module_analysis: &crate::parser::ModuleAnalysis,
-    defs: &[ModuleDefinition],
-    toks: &[crate::parser::SigToken<'_>],
-    trusted: &HashMap<String, ModuleSignature>,
-    lsp_diags: &[Diagnostic],
-    line_index: &LineIndex,
+    info: &MissingPortCtx<'_, '_>,
     inst_name: &str,
     inst_range: (usize, usize),
     missing_ports: &[String],
 ) -> Option<CodeAction> {
+    let doc = info.doc;
+    let module_analysis = info.module_analysis;
+    let defs = info.defs;
+    let toks = info.toks;
+    let trusted = info.trusted;
+    let lsp_diags = info.lsp_diags;
+    let line_index = info.line_index;
     let text = &doc.text;
-    let Some(ctx) = find_instance_ctx(text, doc.dialect, toks, inst_range.0, inst_range.1) else {
-        return None;
-    };
+    let ctx = find_instance_ctx(text, doc.dialect, toks, inst_range.0, inst_range.1)?;
     if ctx.inst_name != inst_name {
         return None;
     }
@@ -1866,10 +1881,8 @@ fn missing_port_action(
             }
             match port.direction {
                 Some(PortDirection::Input) => {
-                    if host.is_port {
-                        if host.direction != Some(PortDirection::Input) {
-                            return None;
-                        }
+                    if host.is_port && host.direction != Some(PortDirection::Input) {
+                        return None;
                     }
                 }
                 Some(PortDirection::Output) => {
@@ -2247,18 +2260,16 @@ pub fn code_actions(
             }
         }
         for (range, instance, missing) in by_instance {
-            if let Some(action) = missing_port_action(
+            let info = MissingPortCtx {
                 doc,
-                module,
-                &defs,
-                &toks,
+                module_analysis: module,
+                defs: &defs,
+                toks: &toks,
                 trusted,
-                &lsp_diags,
-                &line_index,
-                &instance,
-                range,
-                &missing,
-            ) {
+                lsp_diags: &lsp_diags,
+                line_index: &line_index,
+            };
+            if let Some(action) = missing_port_action(&info, &instance, range, &missing) {
                 actions.push((range.0, range.1, action));
             }
         }

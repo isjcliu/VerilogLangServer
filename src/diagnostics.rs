@@ -185,7 +185,7 @@ pub fn diagnostics_with_workspace(
                 }
             }
         }
-        for (_, (start, end)) in stack.into_iter().zip(stack_ranges.into_iter()) {
+        for (_, (start, end)) in stack.into_iter().zip(stack_ranges) {
             let word = &text[start..end];
             drafts.push(draft(
                 VLS001,

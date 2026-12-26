@@ -7,7 +7,7 @@ use lsp_types::Uri;
 use crate::config::{DialectMode, WorkspaceSettings, MAX_WORKSPACE_INCLUDE_PATHS};
 use crate::dialect::Dialect;
 use crate::lexer::{lex, TokenKind};
-use crate::parser::{module_definitions, ModuleSignature, PortDirection};
+use crate::parser::{module_definitions, ModuleDefinition, ModuleSignature, PortDirection};
 
 pub const MAX_DISK_FILES: usize = 512;
 pub const MAX_DISK_FILE_BYTES: usize = 1_048_576;
@@ -85,9 +85,7 @@ pub fn parent_key(key: &str) -> String {
 }
 
 pub fn join_key(base: &str, rel: &str) -> String {
-    if is_absolute_like(rel) {
-        normalize_path_str(rel)
-    } else if base.is_empty() {
+    if is_absolute_like(rel) || base.is_empty() {
         normalize_path_str(rel)
     } else {
         normalize_path_str(&format!("{}/{}", base.trim_end_matches('/'), rel))
@@ -236,7 +234,7 @@ pub fn find_include_directives(text: &str, dialect: Dialect) -> Vec<IncludeDirec
     out
 }
 
-fn read_disk_text(key: &str) -> Option<String> {
+pub(crate) fn read_disk_bytes(key: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(key);
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -249,6 +247,11 @@ fn read_disk_text(key: &str) -> Option<String> {
     if bytes.len() > MAX_DISK_FILE_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+fn read_disk_text(key: &str) -> Option<String> {
+    let bytes = read_disk_bytes(key)?;
     String::from_utf8(bytes).ok()
 }
 
@@ -743,20 +746,30 @@ impl ModuleTable {
 
 /// Compute the workspace-wide module signature table from effective documents.
 pub fn compute_module_table(docs: &[NavDocument]) -> ModuleTable {
-    let mut definitions: HashMap<String, Vec<(bool, ModuleSignature)>> = HashMap::new();
+    let mut defs: Vec<ModuleDefinition> = Vec::new();
     for doc in docs {
-        for def in module_definitions(&doc.text, doc.dialect) {
-            if def.name.is_empty() {
-                continue;
-            }
-            definitions.entry(def.name.clone()).or_default().push((
-                def.has_conditional,
-                ModuleSignature {
-                    name: def.name,
-                    ports: def.ports,
-                },
-            ));
+        defs.extend(module_definitions(&doc.text, doc.dialect));
+    }
+    compute_module_table_from_defs(defs.iter())
+}
+
+/// Aggregate cached per-file module definitions into the workspace table.
+pub(crate) fn compute_module_table_from_defs<'a, I>(defs: I) -> ModuleTable
+where
+    I: IntoIterator<Item = &'a ModuleDefinition>,
+{
+    let mut definitions: HashMap<String, Vec<(bool, ModuleSignature)>> = HashMap::new();
+    for def in defs {
+        if def.name.is_empty() {
+            continue;
         }
+        definitions.entry(def.name.clone()).or_default().push((
+            def.has_conditional,
+            ModuleSignature {
+                name: def.name.clone(),
+                ports: def.ports.clone(),
+            },
+        ));
     }
     let mut table = ModuleTable::default();
     for (name, list) in definitions {

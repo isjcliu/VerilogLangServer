@@ -208,10 +208,10 @@ pub fn format_text_detailed(text: &str, dialect: Dialect, config: FormatConfig) 
         match tok.kind {
             TokenKind::BlockComment { closed: false }
             | TokenKind::StringLiteral { closed: false } => return FormatResult::aborted(text),
-            TokenKind::DirectiveLine | TokenKind::MacroName => {
-                if is_conditional_directive(tok.slice(text)) {
-                    return FormatResult::aborted(text);
-                }
+            TokenKind::DirectiveLine | TokenKind::MacroName
+                if is_conditional_directive(tok.slice(text)) =>
+            {
+                return FormatResult::aborted(text);
             }
             _ => {}
         }
@@ -519,10 +519,10 @@ pub fn format_text_detailed_extended(
         match tok.kind {
             TokenKind::BlockComment { closed: false }
             | TokenKind::StringLiteral { closed: false } => return FormatResult::aborted(text),
-            TokenKind::DirectiveLine | TokenKind::MacroName => {
-                if is_conditional_directive(tok.slice(text)) {
-                    return FormatResult::aborted(text);
-                }
+            TokenKind::DirectiveLine | TokenKind::MacroName
+                if is_conditional_directive(tok.slice(text)) =>
+            {
+                return FormatResult::aborted(text);
             }
             _ => {}
         }
@@ -566,8 +566,8 @@ pub fn format_text_detailed_extended(
             _ => line_tokens[start_line].push(*tok),
         }
         if end_line > start_line {
-            for p in start_line..=end_line {
-                transform_protected[p] = true;
+            for p in &mut transform_protected[start_line..=end_line] {
+                *p = true;
             }
         }
     }
@@ -998,11 +998,7 @@ fn tokenize_operator_line(line: &str) -> Option<Vec<OpTok<'_>>> {
                 OpTokKind::Other
             };
             toks.push(OpTok { kind, text });
-            if kind == OpTokKind::System {
-                prev_sig_text = text.to_string();
-            } else {
-                prev_sig_text = text.to_string();
-            }
+            prev_sig_text = text.to_string();
             continue;
         }
 
@@ -1461,20 +1457,22 @@ impl PortContextScanner {
                 continue;
             }
 
-            if matches!(text, "module" | "macromodule") && is_keyword {
-                if self.header.is_none() && self.stack.is_empty() {
-                    self.header = Some(ModuleHeaderState {
-                        seen_name: false,
-                        ports_opened: false,
-                    });
-                    self.pending = InstancePending::None;
-                    self.prev_hash = false;
-                    continue;
-                }
+            if matches!(text, "module" | "macromodule")
+                && is_keyword
+                && self.header.is_none()
+                && self.stack.is_empty()
+            {
+                self.header = Some(ModuleHeaderState {
+                    seen_name: false,
+                    ports_opened: false,
+                });
+                self.pending = InstancePending::None;
+                self.prev_hash = false;
+                continue;
             }
 
             if let Some(header) = self.header.as_mut() {
-                if header.seen_name == false && is_ident {
+                if !header.seen_name && is_ident {
                     header.seen_name = true;
                 }
                 if text == ";" && self.stack.is_empty() {
@@ -1488,9 +1486,10 @@ impl PortContextScanner {
             }
 
             if self.stack.is_empty() && self.bracket_depth == 0 {
-                if text == ";" || text == "," {
-                    self.pending = InstancePending::None;
-                } else if is_keyword && text != "module" && text != "macromodule" {
+                if text == ";"
+                    || text == ","
+                    || (is_keyword && text != "module" && text != "macromodule")
+                {
                     self.pending = InstancePending::None;
                 } else if is_ident && !self.prev_hash {
                     self.pending = match self.pending {
@@ -1626,8 +1625,7 @@ fn parse_named_port_line(line: &str) -> Option<PortLineMatch> {
         return None;
     }
     let name_start = i;
-    let escaped;
-    if bytes[i] == b'\\' {
+    let escaped = if bytes[i] == b'\\' {
         i += 1;
         let body_start = i;
         while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -1636,16 +1634,16 @@ fn parse_named_port_line(line: &str) -> Option<PortLineMatch> {
         if i == body_start {
             return None;
         }
-        escaped = true;
+        true
     } else if is_ident_start_byte(bytes[i]) {
         i += 1;
         while i < len && is_ident_continue_byte(bytes[i]) {
             i += 1;
         }
-        escaped = false;
+        false
     } else {
         return None;
-    }
+    };
     let name_end = i;
     while i < len && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
@@ -1753,8 +1751,7 @@ fn parse_ansi_port_line(line: &str, dialect: Dialect) -> Option<PortLineMatch> {
     let mut par_depth = 0i32;
     let mut brace_depth = 0i32;
     let mut eq_idx: Option<usize> = None;
-    for idx in 1..decl_end {
-        let tok = code[idx];
+    for (idx, tok) in code[..decl_end].iter().enumerate().skip(1) {
         let txt = tok.slice(line);
         match txt {
             "[" => sq_depth += 1,
@@ -1764,11 +1761,13 @@ fn parse_ansi_port_line(line: &str, dialect: Dialect) -> Option<PortLineMatch> {
             "{" => brace_depth += 1,
             "}" => brace_depth -= 1,
             "," if sq_depth == 0 && par_depth == 0 && brace_depth == 0 => return None,
-            "=" if sq_depth == 0 && par_depth == 0 && brace_depth == 0 => {
-                if is_plain_assignment_eq(line, tok.start) {
-                    eq_idx = Some(idx);
-                    break;
-                }
+            "=" if sq_depth == 0
+                && par_depth == 0
+                && brace_depth == 0
+                && is_plain_assignment_eq(line, tok.start) =>
+            {
+                eq_idx = Some(idx);
+                break;
             }
             _ => {}
         }
@@ -2023,8 +2022,11 @@ fn analyze_assignment_line(
         ) {
             continue;
         }
-        for p in tok.start..tok.end.min(bytes.len()) {
-            is_code[p] = true;
+        let end = tok.end.min(bytes.len());
+        if tok.start < end {
+            for flag in &mut is_code[tok.start..end] {
+                *flag = true;
+            }
         }
     }
 

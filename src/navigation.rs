@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 use lsp_types::{
     DocumentSymbol, Hover, HoverContents, Location, MarkupContent, MarkupKind, Position, Range,
@@ -8,10 +9,14 @@ use lsp_types::{
 use crate::config::DialectMode;
 use crate::dialect::Dialect;
 use crate::lexer::TokenKind;
-use crate::parser::{make_sig_tokens, module_definitions, ModuleDefinition, PortDirection};
+use crate::parser::{
+    make_sig_tokens, module_definitions, ModuleDefinition, ModuleSignature, PortDirection,
+};
 use crate::position::LineIndex;
 use crate::workspace::{
-    find_include_directives, join_key, key_to_uri, parent_key, WorkspaceIndex,
+    compute_module_table_from_defs, find_include_directives, join_key, key_to_uri,
+    ModuleAvailability, parent_key, read_disk_bytes, supported_hdl_extension, IncludeDirective,
+    ModuleTable, SemanticPort, SemanticSignature, WorkspaceIndex, MAX_DISK_FILES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +111,7 @@ impl NTok {
     }
 }
 
+#[derive(Debug)]
 pub struct NavWorkspace {
     pub(crate) docs: Vec<NavDoc>,
     include_paths: Vec<String>,
@@ -152,6 +158,691 @@ impl NavWorkspace {
             }
         }
         None
+    }
+}
+
+/// Open document input for incremental caches, tagged by its internal
+/// per-document revision (never the client-supplied LSP version).
+#[derive(Debug, Clone)]
+pub(crate) struct OpenDocInput {
+    pub(crate) text: String,
+    pub(crate) dialect: Dialect,
+    pub(crate) rev: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContentTag {
+    /// Open document identified by its monotonic per-document revision.
+    Open(u64),
+    /// Frozen workspace disk snapshot identified by `ws_rev`.
+    Disk(u64),
+    /// Live external include target identified by its raw bytes.
+    Dynamic(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct CachedIncludes {
+    tag: ContentTag,
+    directives: Vec<IncludeDirective>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedModuleDefs {
+    tag: ContentTag,
+    defs: Vec<ModuleDefinition>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedNavFile {
+    tag: ContentTag,
+    nav: NavDoc,
+}
+
+#[derive(Debug)]
+struct CachedWorkspace {
+    doc_rev: u64,
+    ws_rev: u64,
+    disk_mode: DialectMode,
+    has_includes: bool,
+    dynamic_targets: BTreeMap<String, Vec<u8>>,
+    nav: NavWorkspace,
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveDoc {
+    key: String,
+    text: String,
+    dialect: Dialect,
+    tag: ContentTag,
+}
+
+struct ClosureResult {
+    docs: Vec<EffectiveDoc>,
+    dynamic_targets: BTreeMap<String, Vec<u8>>,
+    has_includes: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TableDocEntry {
+    dialect: Dialect,
+    tag: ContentTag,
+}
+
+#[derive(Debug)]
+struct TableState {
+    ws_rev: u64,
+    disk_mode: DialectMode,
+    has_includes: bool,
+    docs: BTreeMap<String, TableDocEntry>,
+}
+
+/// Persistent workspace caches shared by navigation requests and the
+/// incremental diagnostic module table.
+#[derive(Debug, Default)]
+pub(crate) struct NavCache {
+    includes: HashMap<(String, Dialect), CachedIncludes>,
+    module_defs: HashMap<(String, Dialect), CachedModuleDefs>,
+    nav_files: HashMap<(String, Dialect), CachedNavFile>,
+    workspace: Option<CachedWorkspace>,
+    table_state: Option<TableState>,
+}
+
+impl NavCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when the cached workspace can be borrowed without any disk probe,
+    /// cloning, or reparsing: no effective document has an `` `include ``
+    /// directive and all internal revisions/modes are unchanged.
+    pub(crate) fn fast_hit(&self, doc_rev: u64, ws_rev: u64, disk_mode: DialectMode) -> bool {
+        self.workspace
+            .as_ref()
+            .map(|ws| {
+                !ws.has_includes
+                    && ws.doc_rev == doc_rev
+                    && ws.ws_rev == ws_rev
+                    && ws.disk_mode == disk_mode
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn current(&self) -> Option<&NavWorkspace> {
+        self.workspace.as_ref().map(|ws| &ws.nav)
+    }
+
+    /// Drop all disk-derived parse caches after a workspace config rebuild.
+    pub(crate) fn drop_disk_caches(&mut self) {
+        self.workspace = None;
+        self.table_state = None;
+        self.includes
+            .retain(|_, entry| matches!(entry.tag, ContentTag::Open(_)));
+        self.module_defs
+            .retain(|_, entry| matches!(entry.tag, ContentTag::Open(_)));
+        self.nav_files
+            .retain(|_, entry| matches!(entry.tag, ContentTag::Open(_)));
+    }
+
+    fn ensure_includes<'a>(
+        map: &'a mut HashMap<(String, Dialect), CachedIncludes>,
+        key: &str,
+        text: &str,
+        dialect: Dialect,
+        tag: &ContentTag,
+    ) -> &'a [IncludeDirective] {
+        let cache_key = (key.to_string(), dialect);
+        let stale = map
+            .get(&cache_key)
+            .map(|entry| entry.tag != *tag)
+            .unwrap_or(true);
+        if stale {
+            let directives = if text.contains("`include") {
+                find_include_directives(text, dialect)
+            } else {
+                Vec::new()
+            };
+            map.insert(
+                cache_key.clone(),
+                CachedIncludes {
+                    tag: tag.clone(),
+                    directives,
+                },
+            );
+        }
+        &map.get(&cache_key).unwrap().directives
+    }
+
+    fn ensure_module_defs(
+        &mut self,
+        key: &str,
+        text: &str,
+        dialect: Dialect,
+        tag: &ContentTag,
+    ) {
+        let cache_key = (key.to_string(), dialect);
+        let stale = self
+            .module_defs
+            .get(&cache_key)
+            .map(|entry| entry.tag != *tag)
+            .unwrap_or(true);
+        if stale {
+            let defs = module_definitions(text, dialect);
+            self.module_defs.insert(
+                cache_key,
+                CachedModuleDefs {
+                    tag: tag.clone(),
+                    defs,
+                },
+            );
+        }
+    }
+
+    fn ensure_nav_doc(
+        &mut self,
+        key: &str,
+        text: &str,
+        dialect: Dialect,
+        tag: &ContentTag,
+    ) -> &NavDoc {
+        let cache_key = (key.to_string(), dialect);
+        let stale = self
+            .nav_files
+            .get(&cache_key)
+            .map(|entry| entry.tag != *tag)
+            .unwrap_or(true);
+        if stale {
+            let includes =
+                Self::ensure_includes(&mut self.includes, key, text, dialect, tag).to_vec();
+            self.ensure_module_defs(key, text, dialect, tag);
+            let defs = self
+                .module_defs
+                .get(&cache_key)
+                .map(|entry| entry.defs.clone())
+                .unwrap_or_default();
+            let nav = build_nav_doc_with_parsed(key.to_string(), text, dialect, &defs, &includes);
+            self.nav_files.insert(
+                cache_key.clone(),
+                CachedNavFile {
+                    tag: tag.clone(),
+                    nav,
+                },
+            );
+        }
+        &self.nav_files.get(&cache_key).unwrap().nav
+    }
+
+    fn compute_effective_docs(
+        &mut self,
+        index: &WorkspaceIndex,
+        open_docs: &BTreeMap<String, OpenDocInput>,
+        disk_mode: DialectMode,
+        ws_rev: u64,
+    ) -> ClosureResult {
+        let mut docs: BTreeMap<String, String> = BTreeMap::new();
+        let mut tags: BTreeMap<String, ContentTag> = BTreeMap::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        let mut processed: HashSet<String> = HashSet::new();
+        let mut dynamic_targets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        for key in &index.source_keys {
+            if open_docs.contains_key(key) {
+                continue;
+            }
+            if let Some(text) = index.disk_files.get(key) {
+                if docs.insert(key.clone(), text.clone()).is_none() {
+                    queued.insert(key.clone());
+                    queue.push_back(key.clone());
+                    tags.insert(key.clone(), ContentTag::Disk(ws_rev));
+                }
+            }
+        }
+        for (key, doc) in open_docs {
+            docs.insert(key.clone(), doc.text.clone());
+            tags.insert(key.clone(), ContentTag::Open(doc.rev));
+            if queued.insert(key.clone()) {
+                queue.push_back(key.clone());
+            }
+        }
+
+        let mut disk_count = docs
+            .keys()
+            .filter(|key| !open_docs.contains_key(*key))
+            .count();
+        let mut has_includes = false;
+
+        while let Some(key) = queue.pop_front() {
+            if !processed.insert(key.clone()) {
+                continue;
+            }
+            let Some(text) = docs.get(&key).cloned() else {
+                continue;
+            };
+            let tag = tags
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ContentTag::Dynamic(text.as_bytes().to_vec()));
+            // Include directives are always scanned with the fixed
+            // SystemVerilog dialect in the effective-closure semantics.
+            let directives = Self::ensure_includes(
+                &mut self.includes,
+                &key,
+                &text,
+                Dialect::SystemVerilog,
+                &tag,
+            )
+            .to_vec();
+            if !directives.is_empty() {
+                has_includes = true;
+            }
+            for inc in directives {
+                let Some(target_key) = index.resolve_include(&key, &inc.raw_path) else {
+                    continue;
+                };
+                if !supported_hdl_extension(Path::new(&target_key)) {
+                    continue;
+                }
+                if docs.contains_key(&target_key) {
+                    if !processed.contains(&target_key) && queued.insert(target_key.clone()) {
+                        queue.push_back(target_key);
+                    }
+                    continue;
+                }
+                if disk_count >= MAX_DISK_FILES {
+                    continue;
+                }
+                let content = if let Some(text) = index.disk_files.get(&target_key) {
+                    Some((text.clone(), ContentTag::Disk(ws_rev)))
+                } else {
+                    read_disk_bytes(&target_key).and_then(|bytes| {
+                        let tag = ContentTag::Dynamic(bytes.clone());
+                        match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                dynamic_targets
+                                    .insert(target_key.clone(), text.as_bytes().to_vec());
+                                Some((text, tag))
+                            }
+                            Err(_) => None,
+                        }
+                    })
+                };
+                let Some((content, target_tag)) = content else {
+                    continue;
+                };
+                docs.insert(target_key.clone(), content);
+                tags.insert(target_key.clone(), target_tag);
+                disk_count += 1;
+                queued.insert(target_key.clone());
+                queue.push_back(target_key);
+            }
+        }
+
+        let effective = docs
+            .into_iter()
+            .map(|(key, text)| {
+                if let Some(open) = open_docs.get(&key) {
+                    EffectiveDoc {
+                        key,
+                        text,
+                        dialect: open.dialect,
+                        tag: ContentTag::Open(open.rev),
+                    }
+                } else {
+                    let dialect = disk_mode.resolve(Dialect::detect("", &key));
+                    let tag = tags.remove(&key).unwrap_or_else(|| {
+                        ContentTag::Dynamic(text.as_bytes().to_vec())
+                    });
+                    EffectiveDoc {
+                        key,
+                        text,
+                        dialect,
+                        tag,
+                    }
+                }
+            })
+            .collect();
+
+        ClosureResult {
+            docs: effective,
+            dynamic_targets,
+            has_includes,
+        }
+    }
+
+    pub(crate) fn ensure_workspace(
+        &mut self,
+        index: &WorkspaceIndex,
+        open_docs: &BTreeMap<String, OpenDocInput>,
+        disk_mode: DialectMode,
+        doc_rev: u64,
+        ws_rev: u64,
+    ) {
+        if self.fast_hit(doc_rev, ws_rev, disk_mode) {
+            return;
+        }
+        let closure = self.compute_effective_docs(index, open_docs, disk_mode, ws_rev);
+        let unchanged = match &self.workspace {
+            Some(cached) => {
+                cached.doc_rev == doc_rev
+                    && cached.ws_rev == ws_rev
+                    && cached.disk_mode == disk_mode
+                    && cached.has_includes == closure.has_includes
+                    && cached.dynamic_targets == closure.dynamic_targets
+                    && cached.nav.docs.len() == closure.docs.len()
+                    && cached
+                        .nav
+                        .docs
+                        .iter()
+                        .zip(closure.docs.iter())
+                        .all(|(nav_doc, effective)| {
+                            nav_doc.key == effective.key
+                                && nav_doc.text == effective.text
+                                && nav_doc.dialect == effective.dialect
+                        })
+            }
+            None => false,
+        };
+        if unchanged {
+            return;
+        }
+
+        let mut nav_docs = Vec::with_capacity(closure.docs.len());
+        for effective in &closure.docs {
+            let nav_doc = self
+                .ensure_nav_doc(
+                    &effective.key,
+                    &effective.text,
+                    effective.dialect,
+                    &effective.tag,
+                )
+                .clone();
+            nav_docs.push(nav_doc);
+        }
+        let nav = NavWorkspace {
+            docs: nav_docs,
+            include_paths: index.include_paths.clone(),
+            filelist_incdirs: index.filelist_incdirs.clone(),
+            roots: index.roots.clone(),
+        };
+        self.workspace = Some(CachedWorkspace {
+            doc_rev,
+            ws_rev,
+            disk_mode,
+            has_includes: closure.has_includes,
+            dynamic_targets: closure.dynamic_targets,
+            nav,
+        });
+    }
+
+    /// Recompute the module table from cached per-file definitions.
+    pub(crate) fn compute_module_table(
+        &mut self,
+        index: &WorkspaceIndex,
+        open_docs: &BTreeMap<String, OpenDocInput>,
+        disk_mode: DialectMode,
+        ws_rev: u64,
+    ) -> ModuleTable {
+        let closure = self.compute_effective_docs(index, open_docs, disk_mode, ws_rev);
+        for effective in &closure.docs {
+            self.ensure_module_defs(
+                &effective.key,
+                &effective.text,
+                effective.dialect,
+                &effective.tag,
+            );
+        }
+        let mut defs: Vec<&[ModuleDefinition]> = Vec::with_capacity(closure.docs.len());
+        for effective in &closure.docs {
+            if let Some(entry) = self
+                .module_defs
+                .get(&(effective.key.clone(), effective.dialect))
+            {
+                defs.push(entry.defs.as_slice());
+            }
+        }
+        let table_state = TableState {
+            ws_rev,
+            disk_mode,
+            has_includes: closure.has_includes,
+            docs: closure
+                .docs
+                .iter()
+                .map(|d| {
+                    (
+                        d.key.clone(),
+                        TableDocEntry {
+                            dialect: d.dialect,
+                            tag: d.tag.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        self.table_state = Some(table_state);
+        compute_module_table_from_defs(defs.into_iter().flatten())
+    }
+
+    /// Incrementally refresh the diagnostic module table when a single document
+    /// lifecycle event changed `changed_key`, with no active include closure and
+    /// unchanged disk index/dialect. Returns `None` when the general closure
+    /// path is required (caller then performs a full recomputation).
+    pub(crate) fn refresh_module_table_for_doc(
+        &mut self,
+        index: &WorkspaceIndex,
+        open_docs: &BTreeMap<String, OpenDocInput>,
+        disk_mode: DialectMode,
+        ws_rev: u64,
+        changed_key: &str,
+        table: &mut ModuleTable,
+    ) -> Option<HashSet<String>> {
+        {
+            let state = self.table_state.as_ref()?;
+            if state.ws_rev != ws_rev || state.disk_mode != disk_mode || state.has_includes {
+                return None;
+            }
+        }
+        let old_entry = self
+            .table_state
+            .as_ref()?
+            .docs
+            .get(changed_key)
+            .map(|entry| TableDocEntry {
+                dialect: entry.dialect,
+                tag: entry.tag.clone(),
+            });
+        let old_names: HashSet<String> = if let Some(entry) = &old_entry {
+            let cached = self
+                .module_defs
+                .get(&(changed_key.to_string(), entry.dialect))?;
+            if cached.tag != entry.tag {
+                return None;
+            }
+            cached
+                .defs
+                .iter()
+                .filter(|d| !d.name.is_empty())
+                .map(|d| d.name.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let new_doc: Option<(TableDocEntry, &str)> = if let Some(open) = open_docs.get(changed_key)
+        {
+            let tag = ContentTag::Open(open.rev);
+            let directives = Self::ensure_includes(
+                &mut self.includes,
+                changed_key,
+                &open.text,
+                Dialect::SystemVerilog,
+                &tag,
+            );
+            if !directives.is_empty() {
+                return None;
+            }
+            Some((
+                TableDocEntry {
+                    dialect: open.dialect,
+                    tag,
+                },
+                open.text.as_str(),
+            ))
+        } else if index.source_keys.iter().any(|key| key == changed_key) {
+            let text = index.disk_files.get(changed_key)?;
+            let dialect = disk_mode.resolve(Dialect::detect("", changed_key));
+            let tag = ContentTag::Disk(ws_rev);
+            let directives = Self::ensure_includes(
+                &mut self.includes,
+                changed_key,
+                text,
+                Dialect::SystemVerilog,
+                &tag,
+            );
+            if !directives.is_empty() {
+                return None;
+            }
+            Some((TableDocEntry { dialect, tag }, text.as_str()))
+        } else {
+            None
+        };
+
+        let new_names: HashSet<String> = if let Some((entry, text)) = &new_doc {
+            self.ensure_module_defs(changed_key, text, entry.dialect, &entry.tag);
+            let cached = self
+                .module_defs
+                .get(&(changed_key.to_string(), entry.dialect))?;
+            if cached.tag != entry.tag {
+                return None;
+            }
+            cached
+                .defs
+                .iter()
+                .filter(|d| !d.name.is_empty())
+                .map(|d| d.name.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        {
+            let state = self.table_state.as_mut()?;
+            match &new_doc {
+                Some((entry, _)) => {
+                    state
+                        .docs
+                        .insert(changed_key.to_string(), entry.clone());
+                }
+                None => {
+                    state.docs.remove(changed_key);
+                }
+            }
+        }
+
+        let affected: HashSet<String> = old_names.union(&new_names).cloned().collect();
+        let mut affected_defs: HashMap<String, Vec<(bool, ModuleSignature)>> = affected
+            .iter()
+            .map(|name| (name.clone(), Vec::new()))
+            .collect();
+        {
+            let state = self.table_state.as_ref()?;
+            for (doc_key, doc_entry) in &state.docs {
+                let cached = self
+                    .module_defs
+                    .get(&(doc_key.clone(), doc_entry.dialect))?;
+                if cached.tag != doc_entry.tag {
+                    return None;
+                }
+                for def in &cached.defs {
+                    if def.name.is_empty() {
+                        continue;
+                    }
+                    if let Some(list) = affected_defs.get_mut(&def.name) {
+                        list.push((
+                            def.has_conditional,
+                            ModuleSignature {
+                                name: def.name.clone(),
+                                ports: def.ports.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut changed: HashSet<String> = HashSet::new();
+        for name in affected {
+            let list = affected_defs.remove(&name).unwrap_or_default();
+            let old_status = table.statuses.get(&name).cloned();
+            let (new_status, new_trusted) = module_availability(&name, &list);
+            let differs = availability_differs(old_status.as_ref(), new_status.as_ref());
+            match new_status {
+                Some(status) => {
+                    table.statuses.insert(name.clone(), status);
+                }
+                None => {
+                    table.statuses.remove(&name);
+                }
+            }
+            match new_trusted {
+                Some(sig) => {
+                    table.trusted.insert(name.clone(), sig);
+                }
+                None => {
+                    table.trusted.remove(&name);
+                }
+            }
+            if differs {
+                changed.insert(name);
+            }
+        }
+        Some(changed)
+    }
+}
+
+fn module_availability(
+    name: &str,
+    list: &[(bool, ModuleSignature)],
+) -> (Option<ModuleAvailability>, Option<ModuleSignature>) {
+    let total = list.len();
+    if total == 0 {
+        return (None, None);
+    }
+    let conditional_count = list.iter().filter(|(conditional, _)| *conditional).count();
+    let ordinary_count = total - conditional_count;
+    if total == 1 && ordinary_count == 1 {
+        let sig = list[0].1.clone();
+        let semantic = SemanticSignature {
+            name: name.to_string(),
+            ports: sig
+                .ports
+                .iter()
+                .map(|port| SemanticPort {
+                    name: port.name.clone(),
+                    direction: port.direction,
+                })
+                .collect(),
+        };
+        (
+            Some(ModuleAvailability::Unique(semantic)),
+            Some(sig),
+        )
+    } else if ordinary_count == 0 {
+        (Some(ModuleAvailability::Conditional), None)
+    } else {
+        (Some(ModuleAvailability::Duplicate), None)
+    }
+}
+
+fn availability_differs(
+    old: Option<&ModuleAvailability>,
+    new: Option<&ModuleAvailability>,
+) -> bool {
+    match (old, new) {
+        (Some(ModuleAvailability::Unique(a)), Some(ModuleAvailability::Unique(b))) => a != b,
+        (None, None) => false,
+        (Some(ModuleAvailability::Duplicate), Some(ModuleAvailability::Duplicate)) => false,
+        (Some(ModuleAvailability::Conditional), Some(ModuleAvailability::Conditional)) => false,
+        _ => true,
     }
 }
 
@@ -415,6 +1106,18 @@ impl<'a> NavBuilder<'a> {
 }
 
 fn build_nav_doc(key: String, text: &str, dialect: Dialect) -> NavDoc {
+    let includes = find_include_directives(text, dialect);
+    let module_defs = module_definitions(text, dialect);
+    build_nav_doc_with_parsed(key, text, dialect, &module_defs, &includes)
+}
+
+fn build_nav_doc_with_parsed(
+    key: String,
+    text: &str,
+    dialect: Dialect,
+    module_defs: &[ModuleDefinition],
+    include_directives: &[IncludeDirective],
+) -> NavDoc {
     let mut builder = NavBuilder {
         key: &key,
         text,
@@ -438,9 +1141,9 @@ fn build_nav_doc(key: String, text: &str, dialect: Dialect) -> NavDoc {
         .collect();
 
     // Includes.
-    for inc in find_include_directives(text, dialect) {
+    for inc in include_directives {
         builder.includes.push(IncludeOcc {
-            raw_path: inc.raw_path,
+            raw_path: inc.raw_path.clone(),
             path_range: inc.path_range,
         });
     }
@@ -518,12 +1221,11 @@ fn build_nav_doc(key: String, text: &str, dialect: Dialect) -> NavDoc {
     }
 
     // Modules (including conditional) from the parser's header definitions.
-    let module_defs = module_definitions(text, dialect);
     for def in module_defs {
         if def.name.is_empty() {
             continue;
         }
-        build_module(&mut builder, &def);
+        build_module(&mut builder, def);
     }
 
     // Also scan modules missed by parser? parser includes all module/macromodule.
@@ -750,11 +1452,13 @@ fn split_segments(b: &NavBuilder<'_>, start: usize, end: usize) -> Vec<(usize, u
     segs
 }
 
+type FunctionHeaderParse = (String, usize, usize, usize, u8, usize, String, Vec<TempName>);
+
 fn parse_function_header(
     b: &NavBuilder<'_>,
     start_idx: usize,
     module_end: usize,
-) -> Option<(String, usize, usize, usize, u8, usize, String, Vec<TempName>)> {
+) -> Option<FunctionHeaderParse> {
     // returns (name, name_idx, name_range start..end via idx, body_start_idx, end_kw_idx, kind flag, detail, args)
     let is_task = b.t(start_idx) == "task";
     let end_kw = if is_task { "endtask" } else { "endfunction" };
@@ -1702,16 +2406,14 @@ fn scan_module_body(
             }
         }
         if is_instantiation_at(b, i, body_end_idx) {
-            i = process_instance(
-                b,
-                i,
-                body_end_idx,
+            let site = InstanceSite {
                 module_offset,
                 module_name,
-                &scopes,
+                scopes: &scopes,
                 module_symbols,
                 subprograms,
-            );
+            };
+            i = process_instance(b, i, body_end_idx, &site);
             continue;
         }
         if is_nav_decl_start(&b.toks, i, body_end_idx, b.text) {
@@ -1840,15 +2542,19 @@ fn scan_module_body(
     }
 }
 
+struct InstanceSite<'a> {
+    module_offset: usize,
+    module_name: &'a str,
+    scopes: &'a [ScopeFrame],
+    module_symbols: &'a HashMap<String, usize>,
+    subprograms: &'a HashMap<String, usize>,
+}
+
 fn process_instance(
     b: &mut NavBuilder<'_>,
     start_idx: usize,
     end_idx: usize,
-    host_module_offset: usize,
-    host_module_name: &str,
-    scopes: &[ScopeFrame],
-    module_symbols: &HashMap<String, usize>,
-    subprograms: &HashMap<String, usize>,
+    site: &InstanceSite<'_>,
 ) -> usize {
     let type_name = b.t(start_idx).to_string();
     let type_tok = b.toks[start_idx];
@@ -1877,11 +2583,7 @@ fn process_instance(
         b.toks[start_idx].start,
         j,
         end_idx,
-        host_module_offset,
-        host_module_name,
-        scopes,
-        module_symbols,
-        subprograms,
+        site,
     ) {
         Some(next) => next,
         None => return skip_instantiation(b, start_idx, end_idx),
@@ -1922,11 +2624,7 @@ fn process_instance(
             b.toks[next_inst].start,
             next_inst,
             end_idx,
-            host_module_offset,
-            host_module_name,
-            scopes,
-            module_symbols,
-            subprograms,
+            site,
         ) {
             Some(next) => p = next,
             None => break,
@@ -1941,12 +2639,13 @@ fn process_instance_one(
     inst_start_byte: usize,
     inst_idx: usize,
     end_idx: usize,
-    host_module_offset: usize,
-    host_module_name: &str,
-    scopes: &[ScopeFrame],
-    module_symbols: &HashMap<String, usize>,
-    subprograms: &HashMap<String, usize>,
+    site: &InstanceSite<'_>,
 ) -> Option<usize> {
+    let host_module_offset = site.module_offset;
+    let host_module_name = site.module_name;
+    let scopes = site.scopes;
+    let module_symbols = site.module_symbols;
+    let subprograms = site.subprograms;
     let mut open_idx = inst_idx + 1;
     while open_idx < end_idx && b.t(open_idx) == "[" {
         open_idx = b
@@ -2152,9 +2851,10 @@ fn decl_hover_markdown(decl: &NavDecl) -> String {
         md.push_str(&format!(" · module `{}`", module));
     }
     md.push('\n');
-    if decl.kind == DeclKind::Module {
-        md.push_str(&format!("```verilog\n{}\n```\n", decl.detail));
-    } else if matches!(decl.kind, DeclKind::Function | DeclKind::Task) {
+    if matches!(
+        decl.kind,
+        DeclKind::Module | DeclKind::Function | DeclKind::Task
+    ) {
         md.push_str(&format!("```verilog\n{}\n```\n", decl.detail));
     } else if decl.kind == DeclKind::Define {
         let body = decl.body_text.as_deref().unwrap_or(&decl.detail);
@@ -2177,7 +2877,7 @@ fn decl_hover_markdown(decl: &NavDecl) -> String {
     }
     if let Some(doc) = &decl.doc_comment {
         if !doc.is_empty() {
-            md.push_str("\n");
+            md.push('\n');
             md.push_str(&escape_markdown(doc));
             md.push('\n');
         }
@@ -2503,10 +3203,8 @@ fn port_references(
     };
     if include_internal {
         for (doc, port_idx) in &port_decl_map {
-            if ambiguous {
-                if origin.map(|o| o.0) != Some(doc.key.as_str()) {
-                    continue;
-                }
+            if ambiguous && origin.map(|o| o.0) != Some(doc.key.as_str()) {
+                continue;
             }
             for occ in &doc.occs {
                 if let OccTarget::Decl(idx) = occ.target {

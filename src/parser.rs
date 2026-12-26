@@ -750,8 +750,8 @@ fn split_top_level_segments(
     let mut brace = 0i32;
     let mut seg_start = start;
     let mut before_comma = None;
-    for i in start..end {
-        let t = toks[i].text;
+    for (i, tok) in toks.iter().enumerate().take(end).skip(start) {
+        let t = tok.text;
         match t {
             "(" => paren += 1,
             ")" => paren = (paren - 1).max(0),
@@ -794,8 +794,8 @@ fn split_top_level_semicolons(
     let mut bracket = 0i32;
     let mut brace = 0i32;
     let mut seg_start = start;
-    for i in start..end {
-        let t = toks[i].text;
+    for (i, tok) in toks.iter().enumerate().take(end).skip(start) {
+        let t = tok.text;
         match t {
             "(" => paren += 1,
             ")" => paren = (paren - 1).max(0),
@@ -2628,11 +2628,11 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                     }
                 }
                 if segments.len() < n {
-                    for j in segments.len()..n {
+                    for port in ports.iter().take(n).skip(segments.len()) {
                         self.issues.push(InstantiationIssue::MissingPort {
                             range: inst_range,
                             instance: inst_name.clone(),
-                            port_name: ports[j].name.clone(),
+                            port_name: port.name.clone(),
                             named: false,
                         });
                     }

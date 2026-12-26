@@ -32,13 +32,13 @@ use crate::dialect::Dialect;
 use crate::diagnostics::diagnostics_with_workspace;
 use crate::formatter::{format_document_extended, format_range_extended};
 use crate::navigation::{
-    definition, document_symbols, hover, references, workspace_symbols, NavWorkspace,
+    definition, document_symbols, hover, references, workspace_symbols, NavCache, OpenDocInput,
 };
 use crate::parser::instantiated_modules;
 use crate::position::LineIndex;
 use crate::semantic_tokens::{legend, semantic_tokens_full, semantic_tokens_full_enhanced};
 use crate::workspace::{
-    changed_modules, compute_module_table, key_to_uri, uri_to_key, ModuleTable, WorkspaceIndex,
+    changed_modules, key_to_uri, uri_to_key, ModuleTable, WorkspaceIndex,
 };
 
 #[derive(Debug, Clone)]
@@ -50,6 +50,11 @@ struct DocumentState {
     /// persisted `dialect.mode` (so forcing verilog/systemverilog/auto applies
     /// immediately without reopening the document or restarting the server).
     auto_dialect: Dialect,
+    /// Cached line index, rebuilt only when `text` is updated at open/change.
+    line_index: LineIndex,
+    /// Internal per-document revision incremented for each accepted lifecycle
+    /// event (never the client-supplied LSP version).
+    rev: u64,
 }
 
 #[derive(Debug)]
@@ -62,6 +67,12 @@ struct ServerState {
     init_format: InitFormatOptions,
     config_path: PathBuf,
     shutdown_requested: bool,
+    /// Strictly monotonic internal document generation counter.
+    doc_rev: u64,
+    /// Strictly monotonic workspace-index rebuild generation counter.
+    ws_rev: u64,
+    /// Persistent navigation / per-file parse caches.
+    cache: NavCache,
 }
 
 impl ServerState {
@@ -74,6 +85,9 @@ impl ServerState {
             init_format: InitFormatOptions::default(),
             config_path,
             shutdown_requested: false,
+            doc_rev: 0,
+            ws_rev: 0,
+            cache: NavCache::new(),
         }
     }
 }
@@ -206,6 +220,7 @@ fn handle_initialize(
     let persisted = load_persisted_config(&state.config_path);
     state.workspace_index =
         WorkspaceIndex::build(state.workspace_roots.clone(), persisted.effective_workspace());
+    state.ws_rev = state.ws_rev.saturating_add(1);
     state.workspace_table = compute_current_table(state, &persisted);
 
     let result = InitializeResult {
@@ -236,12 +251,17 @@ fn handle_notification(
                 let key = uri_to_key(&td.uri).unwrap_or_else(|| td.uri.as_str().to_string());
                 let version = td.version;
                 let text = td.text;
+                let line_index = LineIndex::new(&text);
+                state.doc_rev = state.doc_rev.saturating_add(1);
+                let rev = state.doc_rev;
                 state.docs.insert(
                     key.clone(),
                     DocumentState {
                         text,
                         version,
                         auto_dialect,
+                        line_index,
+                        rev,
                     },
                 );
                 let persisted = load_persisted_config(&state.config_path);
@@ -278,7 +298,8 @@ fn handle_notification(
                     .last()
                     .map(|change| change.text);
                 let key = uri_to_key(&uri).unwrap_or_else(|| uri.as_str().to_string());
-                let snapshot = if let Some(doc) = state.docs.get_mut(&key) {
+                let next_rev = state.doc_rev.saturating_add(1);
+                let accepted = if let Some(doc) = state.docs.get_mut(&key) {
                     // Ignore stale/out-of-order versions silently (no diagnostics push).
                     if version < doc.version {
                         return Ok(());
@@ -286,18 +307,28 @@ fn handle_notification(
                     // Equal or newer versions are valid updates.
                     if let Some(text) = last_text {
                         doc.text = text;
+                        doc.line_index = LineIndex::new(&doc.text);
                     }
                     doc.version = version;
-                    Some((doc.text.clone(), doc.auto_dialect))
+                    doc.rev = next_rev;
+                    true
                 } else {
-                    None
+                    false
                 };
-                if let Some((text, auto_dialect)) = snapshot {
+                if accepted {
+                    state.doc_rev = next_rev;
                     let persisted = load_persisted_config(&state.config_path);
                     refresh_workspace_table(connection, state, &persisted, Some(&key))?;
+                    let Some((diag_text, auto_dialect)) = state
+                        .docs
+                        .get(&key)
+                        .map(|doc| (doc.text.clone(), doc.auto_dialect))
+                    else {
+                        return Ok(());
+                    };
                     let dialect = persisted.effective_dialect(auto_dialect);
                     let diags = compute_diagnostics(
-                        &text,
+                        &diag_text,
                         dialect,
                         persisted.diagnostics_enabled(),
                         state.workspace_table.trusted_map(),
@@ -313,6 +344,7 @@ fn handle_notification(
                 let uri = params.text_document.uri;
                 let key = uri_to_key(&uri).unwrap_or_else(|| uri.as_str().to_string());
                 state.docs.remove(&key);
+                state.doc_rev = state.doc_rev.saturating_add(1);
                 let persisted = load_persisted_config(&state.config_path);
                 refresh_workspace_table(connection, state, &persisted, Some(&key))?;
                 publish_diagnostics(connection, key_to_uri(&key), None, Vec::new())?;
@@ -360,27 +392,30 @@ fn publish_diagnostics(
 fn open_docs_map(
     state: &ServerState,
     persisted: &PersistedConfig,
-) -> BTreeMap<String, (String, Dialect)> {
+) -> BTreeMap<String, OpenDocInput> {
     state
         .docs
         .iter()
         .map(|(key, doc)| {
             (
                 key.clone(),
-                (
-                    doc.text.clone(),
-                    persisted.effective_dialect(doc.auto_dialect),
-                ),
+                OpenDocInput {
+                    text: doc.text.clone(),
+                    dialect: persisted.effective_dialect(doc.auto_dialect),
+                    rev: doc.rev,
+                },
             )
         })
         .collect()
 }
 
-fn compute_current_table(state: &ServerState, persisted: &PersistedConfig) -> ModuleTable {
+fn compute_current_table(state: &mut ServerState, persisted: &PersistedConfig) -> ModuleTable {
     let open_docs = open_docs_map(state, persisted);
     let disk_mode = persisted.dialect_mode.unwrap_or(DialectMode::Auto);
-    let snapshot = state.workspace_index.snapshot(&open_docs, disk_mode);
-    compute_module_table(&snapshot)
+    let ws_rev = state.ws_rev;
+    let index = &state.workspace_index;
+    let cache = &mut state.cache;
+    cache.compute_module_table(index, &open_docs, disk_mode, ws_rev)
 }
 
 /// Rebuild the disk index when `workspace` config changed, recompute the module
@@ -392,15 +427,53 @@ fn refresh_workspace_table(
     persisted: &PersistedConfig,
     skip_key: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let old_table = state.workspace_table.clone();
     let new_ws = persisted.effective_workspace();
+    let mut rebuilt = false;
     if state.workspace_index.config != new_ws {
         state.workspace_index =
             WorkspaceIndex::build(state.workspace_roots.clone(), new_ws);
+        state.ws_rev = state.ws_rev.saturating_add(1);
+        state.cache.drop_disk_caches();
+        rebuilt = true;
     }
-    let new_table = compute_current_table(state, persisted);
-    let changed = changed_modules(&old_table, &new_table);
-    state.workspace_table = new_table;
+    let changed = if !rebuilt {
+        if let Some(changed_key) = skip_key {
+            let open_docs = open_docs_map(state, persisted);
+            let disk_mode = persisted.dialect_mode.unwrap_or(DialectMode::Auto);
+            let ws_rev = state.ws_rev;
+            let index = &state.workspace_index;
+            let cache = &mut state.cache;
+            let table = &mut state.workspace_table;
+            if let Some(changed) = cache.refresh_module_table_for_doc(
+                index,
+                &open_docs,
+                disk_mode,
+                ws_rev,
+                changed_key,
+                table,
+            ) {
+                changed
+            } else {
+                let old_table = state.workspace_table.clone();
+                let new_table = compute_current_table(state, persisted);
+                let changed = changed_modules(&old_table, &new_table);
+                state.workspace_table = new_table;
+                changed
+            }
+        } else {
+            let old_table = state.workspace_table.clone();
+            let new_table = compute_current_table(state, persisted);
+            let changed = changed_modules(&old_table, &new_table);
+            state.workspace_table = new_table;
+            changed
+        }
+    } else {
+        let old_table = state.workspace_table.clone();
+        let new_table = compute_current_table(state, persisted);
+        let changed = changed_modules(&old_table, &new_table);
+        state.workspace_table = new_table;
+        changed
+    };
     if changed.is_empty() {
         return Ok(());
     }
@@ -441,6 +514,20 @@ fn sync_workspace_for_request(
         refresh_workspace_table(connection, state, persisted, None)?;
     }
     Ok(())
+}
+
+/// Ensure the persistent navigation workspace is valid for the current state.
+fn ensure_nav_workspace(state: &mut ServerState, persisted: &PersistedConfig) {
+    let disk_mode = persisted.dialect_mode.unwrap_or(DialectMode::Auto);
+    if state.cache.fast_hit(state.doc_rev, state.ws_rev, disk_mode) {
+        return;
+    }
+    let open_docs = open_docs_map(state, persisted);
+    let doc_rev = state.doc_rev;
+    let ws_rev = state.ws_rev;
+    let index = &state.workspace_index;
+    let cache = &mut state.cache;
+    cache.ensure_workspace(index, &open_docs, disk_mode, doc_rev, ws_rev);
 }
 
 fn send_result<T: serde::Serialize>(
@@ -522,13 +609,17 @@ fn handle_request(
                 send_result(connection, req.id, CompletionResponse::Array(Vec::new()))?;
                 return Ok(());
             }
-            let Some((text, auto_dialect)) = state.docs.get(&key).map(|doc| {
-                (doc.text.clone(), doc.auto_dialect)
-            }) else {
-                send_result(connection, req.id, CompletionResponse::Array(Vec::new()))?;
-                return Ok(());
+            let (auto_dialect, valid_pos) = match state.docs.get(&key) {
+                Some(doc) => (
+                    doc.auto_dialect,
+                    doc.line_index.position_to_byte(&doc.text, pos).is_some(),
+                ),
+                None => {
+                    send_result(connection, req.id, CompletionResponse::Array(Vec::new()))?;
+                    return Ok(());
+                }
             };
-            if LineIndex::new(&text).position_to_byte(&text, pos).is_none() {
+            if !valid_pos {
                 send_error(
                     connection,
                     req.id,
@@ -547,14 +638,15 @@ fn handle_request(
                 indent_width: format.indent_width,
                 use_tabs: format.use_tabs,
             };
-            let open_docs = open_docs_map(state, &persisted);
-            let nav = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
+            ensure_nav_workspace(state, &persisted);
+            let text = state
+                .docs
+                .get(&key)
+                .map(|doc| doc.text.clone())
+                .unwrap_or_default();
+            let nav = state.cache.current().expect("navigation cache initialized");
             let ctx = WorkspaceCompletionContext {
-                nav: &nav,
+                nav,
                 trusted_modules: state.workspace_table.trusted_map(),
                 file_key: &key,
                 format: completion_format,
@@ -629,7 +721,7 @@ fn handle_request(
                 return Ok(());
             };
             // Validate the requested UTF-16 range before feature switches.
-            let index = LineIndex::new(&doc.text);
+            let index = &doc.line_index;
             let valid_range = index
                 .position_to_byte(&doc.text, params.range.start)
                 .is_some()
@@ -684,13 +776,9 @@ fn handle_request(
                 return Ok(());
             }
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let ws = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let symbols = document_symbols(&ws, &key);
+            ensure_nav_workspace(state, &persisted);
+            let ws = state.cache.current().expect("navigation cache initialized");
+            let symbols = document_symbols(ws, &key);
             send_result(connection, req.id, symbols)?;
         }
         WorkspaceSymbolRequest::METHOD => {
@@ -712,13 +800,9 @@ fn handle_request(
                 return Ok(());
             }
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let ws = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let symbols = workspace_symbols(&ws, &params.query);
+            ensure_nav_workspace(state, &persisted);
+            let ws = state.cache.current().expect("navigation cache initialized");
+            let symbols = workspace_symbols(ws, &params.query);
             send_result(connection, req.id, symbols)?;
         }
         HoverRequest::METHOD => {
@@ -746,7 +830,7 @@ fn handle_request(
                 send_result(connection, req.id, Option::<lsp_types::Hover>::None)?;
                 return Ok(());
             };
-            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            let offset = match doc.line_index.position_to_byte(&doc.text, pos_params.position)
             {
                 Some(o) => o,
                 None => {
@@ -763,13 +847,9 @@ fn handle_request(
                 }
             };
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let ws = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let result = hover(&ws, &key, offset);
+            ensure_nav_workspace(state, &persisted);
+            let ws = state.cache.current().expect("navigation cache initialized");
+            let result = hover(ws, &key, offset);
             send_result(connection, req.id, result)?;
         }
         GotoDefinition::METHOD => {
@@ -797,7 +877,7 @@ fn handle_request(
                 send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
                 return Ok(());
             };
-            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            let offset = match doc.line_index.position_to_byte(&doc.text, pos_params.position)
             {
                 Some(o) => o,
                 None => {
@@ -814,13 +894,9 @@ fn handle_request(
                 }
             };
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let ws = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let result = definition(&ws, &key, offset);
+            ensure_nav_workspace(state, &persisted);
+            let ws = state.cache.current().expect("navigation cache initialized");
+            let result = definition(ws, &key, offset);
             send_result(connection, req.id, result)?;
         }
         References::METHOD => {
@@ -848,7 +924,7 @@ fn handle_request(
                 send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
                 return Ok(());
             };
-            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            let offset = match doc.line_index.position_to_byte(&doc.text, pos_params.position)
             {
                 Some(o) => o,
                 None => {
@@ -865,13 +941,9 @@ fn handle_request(
                 }
             };
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let ws = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let result = references(&ws, &key, offset, params.context.include_declaration);
+            ensure_nav_workspace(state, &persisted);
+            let ws = state.cache.current().expect("navigation cache initialized");
+            let result = references(ws, &key, offset, params.context.include_declaration);
             send_result(connection, req.id, result)?;
         }
         PrepareRenameRequest::METHOD => {
@@ -899,11 +971,7 @@ fn handle_request(
             }
             let key = uri_to_key(&params.text_document.uri)
                 .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
-            let Some((text, _auto)) = state
-                .docs
-                .get(&key)
-                .map(|d| (d.text.clone(), d.auto_dialect))
-            else {
+            let Some(doc) = state.docs.get(&key) else {
                 send_result(
                     connection,
                     req.id,
@@ -911,7 +979,7 @@ fn handle_request(
                 )?;
                 return Ok(());
             };
-            let Some(offset) = LineIndex::new(&text).position_to_byte(&text, params.position) else {
+            let Some(offset) = doc.line_index.position_to_byte(&doc.text, params.position) else {
                 send_error(
                     connection,
                     req.id,
@@ -924,13 +992,9 @@ fn handle_request(
                 return Ok(());
             };
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let nav = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            let result = crate::refactor::prepare_rename(&nav, &key, offset);
+            ensure_nav_workspace(state, &persisted);
+            let nav = state.cache.current().expect("navigation cache initialized");
+            let result = crate::refactor::prepare_rename(nav, &key, offset);
             send_result(connection, req.id, result)?;
         }
         Rename::METHOD => {
@@ -953,16 +1017,13 @@ fn handle_request(
             }
             let uri = &params.text_document_position.text_document.uri;
             let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
-            let Some((text, _auto)) = state
-                .docs
-                .get(&key)
-                .map(|d| (d.text.clone(), d.auto_dialect))
-            else {
+            let Some(doc) = state.docs.get(&key) else {
                 send_result(connection, req.id, Option::<WorkspaceEdit>::None)?;
                 return Ok(());
             };
-            let Some(offset) = LineIndex::new(&text)
-                .position_to_byte(&text, params.text_document_position.position)
+            let Some(offset) = doc
+                .line_index
+                .position_to_byte(&doc.text, params.text_document_position.position)
             else {
                 send_error(
                     connection,
@@ -977,13 +1038,9 @@ fn handle_request(
                 return Ok(());
             };
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let nav = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
-            match crate::refactor::rename(&nav, &key, offset, &params.new_name) {
+            ensure_nav_workspace(state, &persisted);
+            let nav = state.cache.current().expect("navigation cache initialized");
+            match crate::refactor::rename(nav, &key, offset, &params.new_name) {
                 Ok(edit) => send_result(connection, req.id, Some(edit))?,
                 Err(crate::refactor::RenameError::InvalidName(msg)) => {
                     send_error(connection, req.id, ErrorCode::InvalidParams, msg)?;
@@ -1010,13 +1067,13 @@ fn handle_request(
             }
             let key = uri_to_key(&params.text_document.uri)
                 .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
-            let Some(text) = state.docs.get(&key).map(|d| d.text.clone()) else {
+            let Some(doc) = state.docs.get(&key) else {
                 send_result(connection, req.id, Vec::<CodeActionOrCommand>::new())?;
                 return Ok(());
             };
-            let li = LineIndex::new(&text);
-            let start_byte = li.position_to_byte(&text, params.range.start);
-            let end_byte = li.position_to_byte(&text, params.range.end);
+            let li = &doc.line_index;
+            let start_byte = li.position_to_byte(&doc.text, params.range.start);
+            let end_byte = li.position_to_byte(&doc.text, params.range.end);
             let (Some(start_byte), Some(end_byte)) = (start_byte, end_byte) else {
                 send_error(
                     connection,
@@ -1042,14 +1099,10 @@ fn handle_request(
                 return Ok(());
             }
             sync_workspace_for_request(connection, state, &persisted)?;
-            let open_docs = open_docs_map(state, &persisted);
-            let nav = NavWorkspace::build(
-                &state.workspace_index,
-                &open_docs,
-                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
-            );
+            ensure_nav_workspace(state, &persisted);
+            let nav = state.cache.current().expect("navigation cache initialized");
             let actions = crate::refactor::code_actions(
-                &nav,
+                nav,
                 &key,
                 state.workspace_table.trusted_map(),
                 start_byte,

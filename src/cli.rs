@@ -81,8 +81,6 @@ where
                 return Err("--config 需要一个非空的路径值".to_string());
             }
             config = Some(PathBuf::from(value));
-        } else if s.starts_with('-') {
-            return Err(format!("未知参数: {s}（使用 --help 查看用法）"));
         } else {
             return Err(format!("未知参数: {s}（使用 --help 查看用法）"));
         }

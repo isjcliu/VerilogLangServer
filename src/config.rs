@@ -178,7 +178,7 @@ impl InitFormatOptions {
     /// initializationOptions.format (valid wins, invalid falls back to the
     /// built-in default) > LSP request FormattingOptions (indent/tabs only)
     /// > built-in defaults. Persisted config is layered by
-    /// `PersistedConfig::apply_to_extended_format`.
+    /// > `PersistedConfig::apply_to_extended_format`.
     pub fn resolve_extended(&self, req: &FormattingOptions) -> ExtendedFormatConfig {
         let legacy = self.resolve(req);
         ExtendedFormatConfig {
