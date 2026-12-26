@@ -203,6 +203,9 @@ fn test_reset_rejects_truncated_and_non_empty_bodies() {
         format: FormatSettings {
             indent_width: 3,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };

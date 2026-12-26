@@ -10,10 +10,10 @@ use serde_json::{json, Value};
 
 use crate::config::{
     config_response_json, load_config_report, parse_valid_indent_width, reset_config_file,
-    save_config_atomic, AppConfig, ConfigValidationError, DialectMode, FormatConfig,
+    save_config_atomic, AppConfig, ConfigValidationError, DialectMode,
 };
 use crate::dialect::Dialect;
-use crate::formatter::format_text_detailed;
+use crate::formatter::{format_text_detailed_extended, ExtendedFormatConfig};
 
 /// Maximum total HTTP request head size (request line + headers + CRLFCRLF).
 pub const MAX_HEADER_BYTES: usize = 8192;
@@ -532,7 +532,7 @@ fn read_body(stream: &mut TcpStream, len: usize, leftover: &[u8]) -> Result<Vec<
 
 struct PreviewParams {
     code: String,
-    format: FormatConfig,
+    format: ExtendedFormatConfig,
     dialect_mode: DialectMode,
     filename: String,
     language_id: String,
@@ -564,7 +564,14 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
         .and_then(|v| v.as_object())
         .ok_or_else(|| "缺少或非法字段: format".to_string())?;
     for key in format_obj.keys() {
-        if !matches!(key.as_str(), "indentWidth" | "useTabs") {
+        if !matches!(
+            key.as_str(),
+            "indentWidth"
+                | "useTabs"
+                | "alignPorts"
+                | "alignAssignments"
+                | "spaceAroundOperators"
+        ) {
             return Err(format!("未知字段: format.{key}"));
         }
     }
@@ -578,6 +585,16 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
         Some(_) => return Err("format.useTabs 必须是布尔值".to_string()),
         None => return Err("缺少字段: format.useTabs".to_string()),
     };
+    let parse_optional_bool = |key: &str| -> Result<bool, String> {
+        match format_obj.get(key) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("format.{key} 必须是布尔值")),
+        }
+    };
+    let align_ports = parse_optional_bool("alignPorts")?;
+    let align_assignments = parse_optional_bool("alignAssignments")?;
+    let space_around_operators = parse_optional_bool("spaceAroundOperators")?;
 
     let dialect_obj = root
         .get("dialect")
@@ -608,9 +625,12 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
 
     Ok(PreviewParams {
         code,
-        format: FormatConfig {
+        format: ExtendedFormatConfig {
             indent_width,
             use_tabs,
+            align_ports,
+            align_assignments,
+            space_around_operators,
         },
         dialect_mode,
         filename,
@@ -629,7 +649,7 @@ fn evaluate_preview(params: &PreviewParams) -> Value {
         &params.language_id,
         &params.filename,
     );
-    let result = format_text_detailed(&params.code, dialect, params.format);
+    let result = format_text_detailed_extended(&params.code, dialect, params.format);
     json!({
         "status": result.status_str(),
         "formatted": result.formatted,

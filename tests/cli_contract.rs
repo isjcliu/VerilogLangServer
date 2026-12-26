@@ -297,22 +297,28 @@ fn test_lsp_mode_uses_config_path_priority_without_gui() {
         stdin.flush().unwrap();
     };
     let read_msg = |stdout: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
-        let mut len = None;
         loop {
-            let mut line = String::new();
-            let n = stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "unexpected EOF from LSP");
-            let t = line.trim_end_matches(['\r', '\n']);
-            if t.is_empty() {
-                break;
+            let mut len = None;
+            loop {
+                let mut line = String::new();
+                let n = stdout.read_line(&mut line).unwrap();
+                assert!(n > 0, "unexpected EOF from LSP");
+                let t = line.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some(rest) = t.strip_prefix("Content-Length:") {
+                    len = Some(rest.trim().parse::<usize>().unwrap());
+                }
             }
-            if let Some(rest) = t.strip_prefix("Content-Length:") {
-                len = Some(rest.trim().parse::<usize>().unwrap());
+            let mut buf = vec![0u8; len.unwrap()];
+            stdout.read_exact(&mut buf).unwrap();
+            let msg: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            if msg.get("id").is_some() && msg.get("method").is_none() {
+                return msg;
             }
+            // Skip server-to-client notifications such as publishDiagnostics.
         }
-        let mut buf = vec![0u8; len.unwrap()];
-        stdout.read_exact(&mut buf).unwrap();
-        serde_json::from_slice(&buf).unwrap()
     };
 
     send(

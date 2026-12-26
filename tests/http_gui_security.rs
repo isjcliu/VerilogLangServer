@@ -10,8 +10,8 @@ use verilog_lang_server::config::{
 };
 
 use common::{
-    config_value, default_config, get_token, http, post_config, put_config, raw_exchange,
-    reset_config, GuiProcess, RequestBuilder, TempDir,
+    config_value, default_config, get_token, http, legacy_config_value, post_config, put_config,
+    raw_exchange, reset_config, GuiProcess, RequestBuilder, TempDir,
 };
 
 fn host_ip(port: u16) -> String {
@@ -59,6 +59,8 @@ fn test_gui_page_assets_config_api_and_routes() {
     assert!(html.contains("semanticTokens"));
     assert!(html.contains("completion"));
     assert!(html.contains("formatting"));
+    assert!(html.contains("diagnostics"));
+    assert!(html.contains("feature-diagnostics"));
     assert!(html.contains("dialect"));
     assert!(html.contains("已格式化"));
     assert!(html.contains("无需变更"));
@@ -185,6 +187,9 @@ fn test_host_origin_fetch_site_and_token_protection() {
         format: FormatSettings {
             indent_width: 3,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };
@@ -733,6 +738,420 @@ fn assert_no_temp_files(dir: &std::path::Path) {
 }
 
 #[test]
+fn test_diagnostics_feature_http_compat_and_validation() {
+    let dir = TempDir::new("gui-diag-config");
+    let config_path = dir.join("config.json");
+    // Legacy three-switch file on disk: missing diagnostics key -> true, no warning.
+    let legacy_disk = legacy_config_value(2, false, false, true, true, "verilog");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&legacy_disk).unwrap(),
+    )
+    .unwrap();
+    let gui = GuiProcess::spawn_with_config(&config_path);
+    let port = gui.port;
+    let host = host_ip(port);
+    let token = get_token(port);
+
+    let get = http(port, "GET", "/api/config", &host, &[], &[]);
+    assert_eq!(get.status, 200, "{}", get.text());
+    let body = get.json();
+    assert_eq!(body["persisted"], true);
+    assert!(
+        body["warning"].is_null(),
+        "legacy missing diagnostics key must yield warning null: {}",
+        get.text()
+    );
+    assert_eq!(body["config"]["features"]["diagnostics"], true);
+    assert_eq!(body["config"]["features"]["semanticTokens"], false);
+    assert_eq!(body["config"]["features"]["completion"], true);
+    assert_eq!(body["config"]["features"]["formatting"], true);
+    assert_eq!(body["config"]["format"]["indentWidth"], 2);
+    assert_eq!(
+        body["config"]["features"].as_object().unwrap().len(),
+        7,
+        "GET /api/config must output all six feature switches: {}",
+        get.text()
+    );
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"]["refactor"], true);
+    assert_eq!(
+        body["config"]["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+    assert!(
+        body["config"].as_object().unwrap().contains_key("workspace"),
+        "GET /api/config must include top-level workspace: {}",
+        get.text()
+    );
+
+    // PUT legacy three-switch payload: accepted, diagnostics defaults to true.
+    let legacy_put = legacy_config_value(3, true, true, false, true, "auto");
+    let reply = put_config(port, &token, &legacy_put);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["config"]["features"]["diagnostics"], true);
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"]["refactor"], true);
+    assert_eq!(body["config"]["features"]["completion"], false);
+    assert_eq!(body["config"]["features"].as_object().unwrap().len(), 7);
+    let disk_value: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(disk_value["features"]["diagnostics"], true);
+    assert_eq!(disk_value["features"]["navigation"], true);
+    assert_eq!(disk_value["features"].as_object().unwrap().len(), 7);
+    assert_eq!(disk_value["workspace"]["includePaths"], json!([]));
+    assert_eq!(disk_value["workspace"]["filelist"], "");
+    let after_put = fs::read(&config_path).unwrap();
+
+    // POST legacy three-switch payload: accepted, diagnostics defaults to true.
+    let legacy_post = legacy_config_value(6, false, false, false, false, "systemverilog");
+    let reply = post_config(port, &token, &legacy_post);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["config"]["features"]["diagnostics"], true);
+    assert_eq!(body["config"]["features"]["semanticTokens"], false);
+    assert_eq!(body["config"]["features"]["refactor"], true);
+    let disk_value: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(disk_value["features"]["diagnostics"], true);
+    assert_eq!(disk_value["features"]["navigation"], true);
+    assert_eq!(disk_value["features"].as_object().unwrap().len(), 7);
+    let after_post = fs::read(&config_path).unwrap();
+
+    // Non-boolean features.diagnostics -> 400 with fields including that path, no write.
+    for method in ["PUT", "POST"] {
+        for bad in [json!("true"), json!(0), json!(null), json!([]) ] {
+            let mut payload = default_config();
+            payload["features"]["diagnostics"] = bad.clone();
+            let reply = http(
+                port,
+                method,
+                "/api/config",
+                &host,
+                &[
+                    ("Origin", &origin_for(&host)),
+                    ("Sec-Fetch-Site", "same-origin"),
+                    ("X-Vls-Token", &token),
+                ],
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            assert_eq!(reply.status, 400, "{method} bad diagnostics {bad}: {}", reply.text());
+            let body = reply.json();
+            assert!(
+                body["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some("features.diagnostics")),
+                "fields missing features.diagnostics: {body}"
+            );
+            assert_eq!(
+                fs::read(&config_path).unwrap(),
+                after_post,
+                "{method} bad diagnostics must not write disk"
+            );
+        }
+    }
+
+    // Original three feature switches remain required for both PUT and POST.
+    for method in ["PUT", "POST"] {
+        for (field, path_name) in [
+            ("semanticTokens", "features.semanticTokens"),
+            ("completion", "features.completion"),
+            ("formatting", "features.formatting"),
+        ] {
+            let mut payload = default_config();
+            payload["features"].as_object_mut().unwrap().remove(field);
+            payload["features"]["diagnostics"] = json!(true);
+            let reply = http(
+                port,
+                method,
+                "/api/config",
+                &host,
+                &[
+                    ("Origin", &origin_for(&host)),
+                    ("Sec-Fetch-Site", "same-origin"),
+                    ("X-Vls-Token", &token),
+                ],
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            assert_eq!(reply.status, 400, "{method} missing {field}: {}", reply.text());
+            let body = reply.json();
+            assert!(
+                body["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(path_name)),
+                "fields missing {path_name}: {body}"
+            );
+            assert_eq!(fs::read(&config_path).unwrap(), after_post);
+        }
+    }
+
+    // Unknown feature key is still rejected with 400 and no write.
+    for method in ["PUT", "POST"] {
+        let mut payload = default_config();
+        payload["features"]["extra"] = json!(true);
+        let reply = http(
+            port,
+            method,
+            "/api/config",
+            &host,
+            &[
+                ("Origin", &origin_for(&host)),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-Vls-Token", &token),
+            ],
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        assert_eq!(reply.status, 400, "{method} unknown key: {}", reply.text());
+        let body = reply.json();
+        assert!(body["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str() == Some("features.extra")));
+        assert_eq!(fs::read(&config_path).unwrap(), after_post);
+    }
+
+    // Explicit diagnostics=false flows through both endpoints and full JSON.
+    let disabled = common::config_value_with_diagnostics(4, false, true, true, true, false, "auto");
+    let reply = put_config(port, &token, &disabled);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["config"]["features"]["diagnostics"], false);
+    let reply = post_config(port, &token, &disabled);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["config"]["features"]["diagnostics"], false);
+    let disk_value: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(disk_value["features"]["diagnostics"], false);
+    assert_eq!(
+        disk_value.as_object().unwrap()["features"]
+            .as_object()
+            .unwrap()
+            .len(),
+        7
+    );
+    // silence unused variables kept for byte comparisons clarity
+    let _ = (after_put, after_post);
+}
+
+#[test]
+fn test_navigation_workspace_http_compat_gui_and_validation() {
+    let dir = TempDir::new("gui-nav-ws");
+    let config_path = dir.join("config.json");
+    // Legacy 3-switch file on disk: navigation and workspace default silently.
+    let legacy_disk = legacy_config_value(2, false, false, true, true, "verilog");
+    fs::write(&config_path, serde_json::to_vec(&legacy_disk).unwrap()).unwrap();
+    let gui = GuiProcess::spawn_with_config(&config_path);
+    let port = gui.port;
+    let host = host_ip(port);
+    let token = get_token(port);
+
+    let get = http(port, "GET", "/api/config", &host, &[], &[]);
+    assert_eq!(get.status, 200, "{}", get.text());
+    let body = get.json();
+    assert_eq!(body["persisted"], true);
+    assert!(body["warning"].is_null(), "warning: {}", get.text());
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"].as_object().unwrap().len(), 7);
+    assert_eq!(
+        body["config"]["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+
+    // GUI page includes the new navigation and workspace controls/JS.
+    let page = http(port, "GET", "/", &host, &[], &[]);
+    assert_eq!(page.status, 200);
+    let html = page.text();
+    for needle in [
+        "feature-navigation",
+        "feature-refactor",
+        "workspace-include-paths",
+        "workspace-filelist",
+        "config.workspace",
+        "config.features.navigation",
+    ] {
+        assert!(html.contains(needle), "GUI page missing {needle}");
+    }
+
+    // PUT legacy 3-switch payload: accepted, navigation + workspace default to canonical.
+    let legacy_put = legacy_config_value(3, true, true, false, true, "auto");
+    let reply = put_config(port, &token, &legacy_put);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"].as_object().unwrap().len(), 7);
+    assert_eq!(
+        body["config"]["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+    let disk_value: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(disk_value["features"]["navigation"], true);
+    assert_eq!(disk_value["features"].as_object().unwrap().len(), 7);
+    assert_eq!(
+        disk_value["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+
+    // POST legacy 4-switch payload (diagnostics but no navigation/workspace).
+    let mut legacy4 = legacy_config_value(6, false, false, false, false, "systemverilog");
+    legacy4["features"]["diagnostics"] = json!(false);
+    let reply = post_config(port, &token, &legacy4);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["config"]["features"]["diagnostics"], false);
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"].as_object().unwrap().len(), 7);
+    assert_eq!(
+        body["config"]["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+
+    // Valid workspace forms accepted; explicit navigation false flows through.
+    let mut valid_ws_payload = config_value(4, false, true, true, true, "auto");
+    valid_ws_payload["features"]["navigation"] = json!(false);
+    valid_ws_payload["workspace"] = json!({});
+    let reply = put_config(port, &token, &valid_ws_payload);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["config"]["features"]["navigation"], false);
+    assert_eq!(
+        reply.json()["config"]["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+
+    let max_paths: Vec<String> = (0..64).map(|i| format!("inc/{i}")).collect();
+    let mut max_payload = config_value(4, false, true, true, true, "auto");
+    max_payload["workspace"] = json!({ "includePaths": max_paths });
+    let reply = post_config(port, &token, &max_payload);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        reply.json()["config"]["workspace"]["includePaths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(reply.json()["config"]["workspace"]["filelist"], "");
+
+    // Baseline for strict rejection disk-hash preservation checks.
+    let baseline_payload = config_value(4, false, true, true, true, "auto");
+    let reply = put_config(port, &token, &baseline_payload);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let baseline_disk = fs::read(&config_path).unwrap();
+
+    let mut too_many = max_paths.clone();
+    too_many.push("inc/extra".to_string());
+    let mut matrix: Vec<(Value, &str)> = Vec::new();
+
+    for bad in [json!("true"), json!(1), json!(null), json!([])] {
+        let mut p = default_config();
+        p["features"]["navigation"] = bad;
+        matrix.push((p, "features.navigation"));
+    }
+    for bad in [json!("true"), json!(0), json!(null), json!([])] {
+        let mut p = default_config();
+        p["features"]["refactor"] = bad;
+        matrix.push((p, "features.refactor"));
+    }
+    for ws in [
+        json!({ "includePaths": too_many }),
+        json!({ "includePaths": [""] }),
+        json!({ "includePaths": ["   "] }),
+        json!({ "includePaths": ["ok", 3] }),
+        json!({ "includePaths": "not-array" }),
+        json!({ "filelist": "   " }),
+        json!({ "filelist": 7 }),
+        json!({ "filelist": null }),
+        json!({ "extra": true }),
+        json!([1, 2]),
+    ] {
+        let mut p = default_config();
+        p["workspace"] = ws.clone();
+        let field = if ws.get("includePaths").is_some() {
+            "workspace.includePaths"
+        } else if ws.get("filelist").is_some() {
+            "workspace.filelist"
+        } else if ws.get("extra").is_some() {
+            "workspace.extra"
+        } else {
+            "workspace"
+        };
+        matrix.push((p, field));
+    }
+
+    for (payload, expected_field) in matrix {
+        for method in ["PUT", "POST"] {
+            let reply = http(
+                port,
+                method,
+                "/api/config",
+                &host,
+                &[
+                    ("Origin", &origin_for(&host)),
+                    ("Sec-Fetch-Site", "same-origin"),
+                    ("X-Vls-Token", &token),
+                    ("Content-Type", "application/json"),
+                ],
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            assert_eq!(
+                reply.status,
+                400,
+                "{method} invalid payload {payload}: {}",
+                reply.text()
+            );
+            let body = reply.json();
+            assert!(
+                body["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(expected_field)),
+                "{method} expected field {expected_field}, got {body}"
+            );
+            assert_eq!(
+                fs::read(&config_path).unwrap(),
+                baseline_disk,
+                "{method} rejected payload must not modify disk: {payload}"
+            );
+        }
+    }
+
+    // Tolerant disk read for navigation/workspace: invalid fields warn and fall
+    // back while valid siblings are preserved; unknown workspace keys ignored.
+    fs::write(
+        &config_path,
+        br#"{
+            "features": {
+                "semanticTokens": true,
+                "completion": true,
+                "formatting": true,
+                "diagnostics": true,
+                "navigation": "bad"
+            },
+            "workspace": {
+                "includePaths": ["rtl/inc"],
+                "filelist": "   ",
+                "unknown": 1
+            }
+        }"#,
+    )
+    .unwrap();
+    let get = http(port, "GET", "/api/config", &host, &[], &[]);
+    assert_eq!(get.status, 200, "{}", get.text());
+    let body = get.json();
+    let warning = body["warning"].as_str().expect("warning expected");
+    assert!(warning.contains("features.navigation"), "{warning}");
+    assert!(warning.contains("workspace.filelist"), "{warning}");
+    assert_eq!(body["config"]["features"]["navigation"], true);
+    assert_eq!(body["config"]["features"]["refactor"], true);
+    assert_eq!(
+        body["config"]["workspace"],
+        json!({ "includePaths": ["rtl/inc"], "filelist": "" })
+    );
+}
+
+#[test]
 fn test_concurrent_save_and_reset_consistency() {
     let dir = TempDir::new("gui-concurrent-reset");
     let config_path = dir.join("config.json");
@@ -861,6 +1280,9 @@ fn test_write_endpoints_full_origin_and_token_negative_matrix() {
         format: FormatSettings {
             indent_width: 3,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };

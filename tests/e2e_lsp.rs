@@ -13,6 +13,7 @@ struct LspClient {
     stdout: BufReader<ChildStdout>,
     next_id: i64,
     config_path: PathBuf,
+    notifications: Vec<Value>,
 }
 
 impl LspClient {
@@ -42,6 +43,7 @@ impl LspClient {
             stdout,
             next_id: 1,
             config_path,
+            notifications: Vec::new(),
         }
     }
 
@@ -72,7 +74,7 @@ impl LspClient {
         }));
     }
 
-    fn read_response(&mut self) -> Value {
+    fn read_message(&mut self) -> Value {
         let mut content_length: Option<usize> = None;
         loop {
             let mut line = String::new();
@@ -90,6 +92,26 @@ impl LspClient {
         let mut buf = vec![0u8; len];
         self.stdout.read_exact(&mut buf).unwrap();
         serde_json::from_slice(&buf).unwrap()
+    }
+
+    fn read_response(&mut self) -> Value {
+        loop {
+            let message = self.read_message();
+            if message.get("id").is_some() && message.get("method").is_none() {
+                return message;
+            }
+            if message.get("id").is_none() && message.get("method").is_some() {
+                // Preserve server notifications (e.g. publishDiagnostics) so
+                // tests can verify uri/version/clear payloads after a barrier.
+                self.notifications.push(message);
+                continue;
+            }
+            panic!("unexpected LSP message while waiting for response: {message}");
+        }
+    }
+
+    fn take_notifications(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.notifications)
     }
 
     fn wait_exit(mut self) -> i32 {
@@ -166,6 +188,34 @@ fn test_e2e_lsp_lifecycle_and_features() {
     assert_eq!(resp_v["id"], id);
     assert_eq!(resp_v["result"]["data"].as_array().unwrap().len(), 2 * 5);
 
+    // Both didOpen notifications were queued before this request's response.
+    let notes = client.take_notifications();
+    let publish: Vec<&Value> = notes
+        .iter()
+        .filter(|n| n["method"] == "textDocument/publishDiagnostics")
+        .collect();
+    assert_eq!(publish.len(), 2, "expected one publish per opened doc: {notes:?}");
+    for expected_uri in [uri_v, uri_sv] {
+        let notif = publish
+            .iter()
+            .find(|n| n["params"]["uri"].as_str() == Some(expected_uri))
+            .unwrap_or_else(|| panic!("missing publishDiagnostics for {expected_uri}: {notes:?}"));
+        assert_eq!(notif["params"]["version"], 1);
+        let diags = notif["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(diags.len(), 2, "x should be undriven+unused: {notif}");
+        let codes: Vec<&str> = diags
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert_eq!(codes, vec!["VLS003", "VLS004"], "diagnostics: {notif}");
+        for d in diags {
+            assert_eq!(d["source"], "verilog-lang-server");
+            assert_eq!(d["severity"], 2);
+            assert_eq!(d["range"]["start"], json!({ "line": 1, "character": 6 }));
+            assert_eq!(d["range"]["end"], json!({ "line": 1, "character": 7 }));
+        }
+    }
+
     let id = client.send_request(
         "textDocument/semanticTokens/full",
         json!({ "textDocument": { "uri": uri_sv } }),
@@ -200,6 +250,15 @@ fn test_e2e_lsp_lifecycle_and_features() {
     );
     let comp_resp = client.read_response();
     assert_eq!(comp_resp["id"], id);
+    // Only the valid didChange (version 2) publishes diagnostics; the stale
+    // version 1 edit produces no notification at all.
+    let notes = client.take_notifications();
+    assert_eq!(notes.len(), 1, "stale didChange must not notify: {notes:?}");
+    let notif = &notes[0];
+    assert_eq!(notif["method"], "textDocument/publishDiagnostics");
+    assert_eq!(notif["params"]["uri"].as_str(), Some(uri_sv));
+    assert_eq!(notif["params"]["version"], 2);
+    assert_eq!(notif["params"]["diagnostics"], json!([]));
     let items = comp_resp["result"].as_array().unwrap();
     let labels: Vec<&str> = items.iter().map(|i| i["label"].as_str().unwrap()).collect();
     assert_eq!(
@@ -248,6 +307,19 @@ fn test_e2e_lsp_lifecycle_and_features() {
     let closed_st = client.read_response();
     assert_eq!(closed_st["id"], id);
     assert!(closed_st["result"]["data"].as_array().unwrap().is_empty());
+    // didClose pushes a clear notification with version None and [].
+    let notes = client.take_notifications();
+    assert_eq!(notes.len(), 1, "didClose must publish clear: {notes:?}");
+    let notif = &notes[0];
+    assert_eq!(notif["method"], "textDocument/publishDiagnostics");
+    assert_eq!(notif["params"]["uri"].as_str(), Some(uri_v));
+    assert!(
+        notif["params"]
+            .get("version")
+            .map_or(true, |v| v.is_null()),
+        "didClose version must be None/null: {notif}"
+    );
+    assert_eq!(notif["params"]["diagnostics"], json!([]));
 
     let id = client.send_request(
         "textDocument/completion",
@@ -270,6 +342,10 @@ fn test_e2e_lsp_lifecycle_and_features() {
     let closed_fmt = client.read_response();
     assert_eq!(closed_fmt["id"], id);
     assert!(closed_fmt["result"].as_array().unwrap().is_empty());
+    assert!(
+        client.take_notifications().is_empty(),
+        "closed-doc requests/edits must not emit further diagnostics"
+    );
 
     // 9. Clean shutdown + exit -> exit code 0
     let id = client.send_request("shutdown", Value::Null);

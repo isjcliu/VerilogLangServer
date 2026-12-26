@@ -52,6 +52,60 @@ pub fn config_value(
     formatting: bool,
     mode: &str,
 ) -> Value {
+    config_value_with_diagnostics(
+        indent_width,
+        use_tabs,
+        semantic_tokens,
+        completion,
+        formatting,
+        true,
+        mode,
+    )
+}
+
+pub fn config_value_with_diagnostics(
+    indent_width: u32,
+    use_tabs: bool,
+    semantic_tokens: bool,
+    completion: bool,
+    formatting: bool,
+    diagnostics: bool,
+    mode: &str,
+) -> Value {
+    json!({
+        "format": {
+            "indentWidth": indent_width,
+            "useTabs": use_tabs,
+            "alignPorts": false,
+            "alignAssignments": false,
+            "spaceAroundOperators": false
+        },
+        "features": {
+            "semanticTokens": semantic_tokens,
+            "semanticTokensEnhanced": false,
+            "completion": completion,
+            "formatting": formatting,
+            "diagnostics": diagnostics,
+            "navigation": true,
+            "refactor": true
+        },
+        "dialect": { "mode": mode },
+        "workspace": {
+            "includePaths": [],
+            "filelist": ""
+        }
+    })
+}
+
+/// Legacy three-switch config payload without `features.diagnostics`.
+pub fn legacy_config_value(
+    indent_width: u32,
+    use_tabs: bool,
+    semantic_tokens: bool,
+    completion: bool,
+    formatting: bool,
+    mode: &str,
+) -> Value {
     json!({
         "format": { "indentWidth": indent_width, "useTabs": use_tabs },
         "features": {
@@ -408,6 +462,7 @@ pub struct LspClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: i64,
+    notifications: Vec<Value>,
 }
 
 impl LspClient {
@@ -428,6 +483,7 @@ impl LspClient {
             stdin,
             stdout,
             next_id: 1,
+            notifications: Vec::new(),
         }
     }
 
@@ -447,9 +503,20 @@ impl LspClient {
             "method": method,
             "params": params,
         }));
-        let response = self.read_message();
-        assert_eq!(response["id"], id, "response id mismatch: {response}");
-        response
+        loop {
+            let response = self.read_message();
+            if response.get("id").and_then(|v| v.as_i64()) == Some(id)
+                && response.get("method").is_none()
+            {
+                return response;
+            }
+            if response.get("id").is_none() && response.get("method").is_some() {
+                // Server-to-client notification (e.g. publishDiagnostics).
+                self.notifications.push(response);
+                continue;
+            }
+            panic!("unexpected LSP message while waiting for response id {id}: {response}");
+        }
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
@@ -458,6 +525,23 @@ impl LspClient {
             "method": method,
             "params": params,
         }));
+    }
+
+    pub fn change(&mut self, uri: &str, version: i64, text: &str) {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        );
+    }
+
+    pub fn close(&mut self, uri: &str) {
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        );
     }
 
     pub fn read_message(&mut self) -> Value {
@@ -480,18 +564,41 @@ impl LspClient {
         serde_json::from_slice(&buf).unwrap()
     }
 
-    pub fn initialize(&mut self, initialization_options: Value) {
-        let resp = self.request(
-            "initialize",
-            json!({
-                "processId": null,
-                "rootUri": null,
-                "capabilities": {},
-                "initializationOptions": initialization_options
-            }),
-        );
+    pub fn take_notifications(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    pub fn notifications(&self) -> &[Value] {
+        &self.notifications
+    }
+
+    pub fn initialize_with_params(&mut self, params: Value) {
+        let resp = self.request("initialize", params);
         assert!(resp.get("error").is_none(), "initialize failed: {resp}");
         self.notify("initialized", json!({}));
+    }
+
+    pub fn initialize(&mut self, initialization_options: Value) {
+        self.initialize_with_params(json!({
+            "processId": null,
+            "rootUri": null,
+            "capabilities": {},
+            "initializationOptions": initialization_options
+        }));
+    }
+
+    pub fn initialize_with_root(
+        &mut self,
+        root_uri: Option<&str>,
+        initialization_options: Value,
+    ) {
+        self.initialize_with_params(json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "workspaceFolders": root_uri.map(|r| vec![json!({ "uri": r, "name": "ws" })]),
+            "capabilities": {},
+            "initializationOptions": initialization_options
+        }));
     }
 
     pub fn open(&mut self, uri: &str, language_id: &str, text: &str) {

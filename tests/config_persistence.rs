@@ -10,8 +10,9 @@ use verilog_lang_server::config::{
     atomic_write_bytes, config_response_json, default_config_path, load_config_report,
     load_persisted_config, parse_valid_indent_width, reset_config_file, resolve_config_path,
     save_config_atomic, AppConfig, ConfigValidationError, DialectMode, FormatConfig,
-    InitFormatOptions, PersistedConfig, PersistedFeatures, PersistedFormat, CONFIG_ENV_VAR,
-    DEFAULT_INDENT_WIDTH, MAX_INDENT_WIDTH, MIN_INDENT_WIDTH,
+    InitFormatOptions, PersistedConfig, PersistedFeatures, PersistedFormat, WorkspaceSettings,
+    CONFIG_ENV_VAR, DEFAULT_INDENT_WIDTH, MAX_INDENT_WIDTH, MAX_WORKSPACE_INCLUDE_PATHS,
+    MIN_INDENT_WIDTH,
 };
 use verilog_lang_server::dialect::Dialect;
 
@@ -228,6 +229,10 @@ fn test_tolerant_partial_invalid_corrupt_and_unknown_fields() {
     assert!(!p.semantic_tokens_enabled());
     assert!(!p.completion_enabled());
     assert!(!p.formatting_enabled());
+    // Legacy file without features.diagnostics defaults to enabled silently.
+    assert_eq!(p.features.diagnostics, None);
+    assert!(p.diagnostics_enabled());
+    assert!(report.effective.features.diagnostics);
     assert_eq!(
         p.effective_dialect(Dialect::Verilog),
         Dialect::SystemVerilog
@@ -446,6 +451,9 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
         format: verilog_lang_server::config::FormatSettings {
             indent_width: 2,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };
@@ -470,8 +478,11 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
         format: verilog_lang_server::config::FormatSettings {
             indent_width: 6,
             use_tabs: true,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
-        ..cfg2
+        ..cfg2.clone()
     };
     save_config_atomic(&path, &cfg6).unwrap();
     assert_eq!(load_config_report(&path).effective, cfg6);
@@ -488,8 +499,11 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
         format: verilog_lang_server::config::FormatSettings {
             indent_width: 6,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
-        ..cfg2
+        ..cfg2.clone()
     };
     save_config_atomic(&path, &cfg6_same_len).unwrap();
     assert_eq!(load_config_report(&path).effective.format.indent_width, 6);
@@ -541,6 +555,9 @@ fn test_atomic_replace_failure_preserves_existing_file_bytes() {
         format: verilog_lang_server::config::FormatSettings {
             indent_width: 2,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };
@@ -551,6 +568,9 @@ fn test_atomic_replace_failure_preserves_existing_file_bytes() {
         format: verilog_lang_server::config::FormatSettings {
             indent_width: 8,
             use_tabs: true,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         },
         ..AppConfig::default()
     };
@@ -613,18 +633,465 @@ fn test_atomic_replace_failure_preserves_existing_file_bytes() {
 }
 
 #[test]
+fn test_diagnostics_feature_config_compatibility() {
+    let dir = TempDir::new("config-diagnostics-compat");
+    let path = dir.join("config.json");
+
+    // Canonical config output always includes all six feature switches and workspace.
+    let canonical = AppConfig::default().to_json_value();
+    assert_eq!(
+        canonical["features"],
+        json!({
+            "semanticTokens": true,
+            "semanticTokensEnhanced": false,
+            "completion": true,
+            "formatting": true,
+            "diagnostics": true,
+            "navigation": true,
+            "refactor": true
+        })
+    );
+    assert_eq!(
+        canonical["workspace"],
+        json!({
+            "includePaths": [],
+            "filelist": ""
+        })
+    );
+
+    // Legacy file lacking features.diagnostics: defaults to true with NO warning.
+    write_text(
+        &path,
+        r#"{
+            "format": { "indentWidth": 2, "useTabs": false },
+            "features": { "semanticTokens": false, "completion": false, "formatting": false },
+            "dialect": { "mode": "verilog" }
+        }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.persisted);
+    assert!(report.warning.is_none(), "legacy missing key must not warn: {:?}", report.warning);
+    assert_eq!(report.persisted_config.features.diagnostics, None);
+    assert!(report.persisted_config.diagnostics_enabled());
+    assert!(report.effective.features.diagnostics);
+    assert!(!report.effective.features.semantic_tokens);
+    assert!(!report.effective.features.completion);
+    assert!(!report.effective.features.formatting);
+
+    // Explicit valid diagnostics=false is honored with no warning.
+    write_text(
+        &path,
+        r#"{ "features": { "semanticTokens": true, "completion": true, "formatting": true, "diagnostics": false } }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none(), "{:?}", report.warning);
+    assert_eq!(report.persisted_config.features.diagnostics, Some(false));
+    assert!(!report.persisted_config.diagnostics_enabled());
+    assert!(!report.effective.features.diagnostics);
+
+    // Present-but-invalid diagnostics warns and falls back to true.
+    for bad in ["\"yes\"", "1", "null", "[]"] {
+        let content = format!(
+            r#"{{ "features": {{ "semanticTokens": false, "completion": true, "formatting": true, "diagnostics": {bad} }} }}"#
+        );
+        write_text(&path, &content);
+        let report = load_config_report(&path);
+        let warning = report.warning.expect("warning expected");
+        assert!(
+            warning.contains("features.diagnostics"),
+            "warning: {warning}"
+        );
+        assert_eq!(report.persisted_config.features.diagnostics, None);
+        assert!(report.effective.features.diagnostics);
+        assert!(!report.effective.features.semantic_tokens);
+    }
+
+    // Strict parse: legacy three-switch payload defaults diagnostics to true.
+    let legacy = json!({
+        "format": { "indentWidth": 4, "useTabs": false },
+        "features": { "semanticTokens": true, "completion": true, "formatting": true },
+        "dialect": { "mode": "auto" }
+    });
+    let parsed = AppConfig::parse_strict_value(&legacy).expect("legacy payload is accepted");
+    assert!(parsed.features.diagnostics);
+    assert_eq!(parsed.to_json_value()["features"]["diagnostics"], true);
+
+    // Explicit diagnostics values are accepted when boolean.
+    for value in [true, false] {
+        let mut payload = legacy.clone();
+        payload["features"]["diagnostics"] = json!(value);
+        let parsed = AppConfig::parse_strict_value(&payload).expect("explicit diagnostics");
+        assert_eq!(parsed.features.diagnostics, value);
+    }
+
+    // Non-boolean diagnostics is rejected with features.diagnostics in fields.
+    for bad in [json!("false"), json!(0), json!(null), json!([])] {
+        let mut payload = legacy.clone();
+        payload["features"]["diagnostics"] = bad.clone();
+        let err = AppConfig::parse_strict_value(&payload).expect_err("invalid diagnostics");
+        assert!(
+            err.fields.contains(&"features.diagnostics".to_string()),
+            "bad {bad}: {:?}",
+            err.fields
+        );
+    }
+
+    // Original three feature switches remain required even when diagnostics exists.
+    for (field, path_name) in [
+        ("semanticTokens", "features.semanticTokens"),
+        ("completion", "features.completion"),
+        ("formatting", "features.formatting"),
+    ] {
+        let mut payload = legacy.clone();
+        payload["features"]["diagnostics"] = json!(true);
+        payload["features"].as_object_mut().unwrap().remove(field);
+        let err = AppConfig::parse_strict_value(&payload).expect_err("missing required switch");
+        assert!(
+            err.fields.contains(&path_name.to_string()),
+            "missing {path_name}: {:?}",
+            err.fields
+        );
+    }
+
+    // Unknown fields in features are still rejected.
+    let mut payload = legacy.clone();
+    payload["features"]["extra"] = json!(true);
+    let err = AppConfig::parse_strict_value(&payload).expect_err("unknown feature field");
+    assert!(err.fields.contains(&"features.extra".to_string()));
+}
+
+#[test]
+fn test_navigation_and_workspace_config_strict_and_tolerant() {
+    let dir = TempDir::new("config-nav-workspace");
+    let path = dir.join("config.json");
+
+    // Defaults: navigation=true, workspace defaults.
+    let defaults = AppConfig::default();
+    assert!(defaults.features.navigation);
+    assert_eq!(defaults.workspace, WorkspaceSettings::default());
+    assert_eq!(defaults.workspace.include_paths, Vec::<String>::new());
+    assert_eq!(defaults.workspace.filelist, "");
+    assert_eq!(
+        defaults.to_json_value()["workspace"],
+        json!({ "includePaths": [], "filelist": "" })
+    );
+    assert_eq!(
+        defaults.to_json_value()["features"]["navigation"],
+        true
+    );
+
+    // Legacy 3-switch and 4-switch payloads are accepted, filling defaults.
+    let legacy3 = json!({
+        "format": { "indentWidth": 4, "useTabs": false },
+        "features": { "semanticTokens": true, "completion": true, "formatting": true },
+        "dialect": { "mode": "auto" }
+    });
+    let parsed = AppConfig::parse_strict_value(&legacy3).expect("legacy 3-switch");
+    assert!(parsed.features.navigation);
+    assert!(parsed.features.diagnostics);
+    assert_eq!(parsed.workspace, WorkspaceSettings::default());
+    assert_eq!(parsed.to_json_value()["features"]["navigation"], true);
+
+    let mut legacy4 = legacy3.clone();
+    legacy4["features"]["diagnostics"] = json!(false);
+    let parsed = AppConfig::parse_strict_value(&legacy4).expect("legacy 4-switch");
+    assert!(!parsed.features.diagnostics);
+    assert!(parsed.features.navigation);
+    assert_eq!(parsed.workspace, WorkspaceSettings::default());
+
+    // Explicit navigation booleans work; non-booleans reject with field path.
+    for v in [true, false] {
+        let mut p = legacy3.clone();
+        p["features"]["navigation"] = json!(v);
+        let parsed = AppConfig::parse_strict_value(&p).unwrap();
+        assert_eq!(parsed.features.navigation, v);
+    }
+    for bad in [json!("true"), json!(1), json!(null), json!([])] {
+        let mut p = legacy3.clone();
+        p["features"]["navigation"] = bad.clone();
+        let err = AppConfig::parse_strict_value(&p).expect_err("bad navigation");
+        assert!(
+            err.fields.contains(&"features.navigation".to_string()),
+            "bad {bad}: {:?}",
+            err.fields
+        );
+    }
+
+    // Empty workspace object and each single-key object fill missing defaults.
+    for (value, expected) in [
+        (
+            json!({}),
+            WorkspaceSettings {
+                include_paths: vec![],
+                filelist: String::new(),
+            },
+        ),
+        (
+            json!({ "includePaths": ["rtl/inc", "  common  "] }),
+            WorkspaceSettings {
+                include_paths: vec!["rtl/inc".to_string(), "common".to_string()],
+                filelist: String::new(),
+            },
+        ),
+        (
+            json!({ "filelist": " files.f " }),
+            WorkspaceSettings {
+                include_paths: vec![],
+                filelist: "files.f".to_string(),
+            },
+        ),
+        (
+            json!({ "includePaths": [], "filelist": "" }),
+            WorkspaceSettings::default(),
+        ),
+    ] {
+        let mut p = legacy3.clone();
+        p["workspace"] = value.clone();
+        let parsed = AppConfig::parse_strict_value(&p)
+            .unwrap_or_else(|e| panic!("workspace {value} should be valid: {e:?}"));
+        assert_eq!(parsed.workspace, expected);
+    }
+
+    // 64 includePaths valid, 65 rejected.
+    let max_paths: Vec<String> = (0..MAX_WORKSPACE_INCLUDE_PATHS)
+        .map(|i| format!("inc/{i}"))
+        .collect();
+    let mut p = legacy3.clone();
+    p["workspace"] = json!({ "includePaths": max_paths });
+    let parsed = AppConfig::parse_strict_value(&p).expect("64 paths accepted");
+    assert_eq!(parsed.workspace.include_paths.len(), MAX_WORKSPACE_INCLUDE_PATHS);
+    let too_many: Vec<String> = (0..=MAX_WORKSPACE_INCLUDE_PATHS)
+        .map(|i| format!("inc/{i}"))
+        .collect();
+    let mut p = legacy3.clone();
+    p["workspace"] = json!({ "includePaths": too_many });
+    let err = AppConfig::parse_strict_value(&p).expect_err("65 paths rejected");
+    assert!(err.fields.contains(&"workspace.includePaths".to_string()));
+
+    // Invalid workspace fields.
+    let invalid_workspaces: Vec<(Value, &str)> = vec![
+        (json!({ "includePaths": "rtl" }), "workspace.includePaths"),
+        (json!({ "includePaths": [""] }), "workspace.includePaths"),
+        (json!({ "includePaths": ["   "] }), "workspace.includePaths"),
+        (json!({ "includePaths": ["ok", 1] }), "workspace.includePaths"),
+        (json!({ "filelist": "   " }), "workspace.filelist"),
+        (json!({ "filelist": 5 }), "workspace.filelist"),
+        (json!({ "filelist": null }), "workspace.filelist"),
+        (json!({ "extra": true }), "workspace.extra"),
+        (json!([1, 2]), "workspace"),
+        (json!("workspace"), "workspace"),
+    ];
+    for (ws, field) in invalid_workspaces {
+        let mut p = legacy3.clone();
+        p["workspace"] = ws.clone();
+        let err = match AppConfig::parse_strict_value(&p) {
+            Ok(_) => panic!("workspace {ws} should be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.fields.contains(&field.to_string()),
+            "workspace {ws}: expected {field}, got {:?}",
+            err.fields
+        );
+    }
+
+    // Tolerant disk read: missing navigation/workspace keys produce no warning.
+    write_text(
+        &path,
+        r#"{ "format": { "indentWidth": 3, "useTabs": true }, "features": { "semanticTokens": false, "completion": true, "formatting": true, "diagnostics": true } }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none(), "{:?}", report.warning);
+    assert!(report.effective.features.navigation);
+    assert_eq!(report.effective.workspace, WorkspaceSettings::default());
+    assert_eq!(report.persisted_config.features.navigation, None);
+    assert_eq!(report.persisted_config.workspace.include_paths, None);
+    assert_eq!(report.persisted_config.workspace.filelist, None);
+
+    // Invalid navigation flag warns and falls back to true while keeping valid siblings.
+    write_text(
+        &path,
+        r#"{ "features": { "semanticTokens": false, "completion": true, "formatting": true, "diagnostics": false, "navigation": "yes" } }"#,
+    );
+    let report = load_config_report(&path);
+    let warning = report.warning.expect("navigation warning");
+    assert!(warning.contains("features.navigation"), "{warning}");
+    assert!(report.effective.features.navigation);
+    assert!(!report.effective.features.semantic_tokens);
+    assert!(!report.effective.features.diagnostics);
+
+    // Valid workspace fields are honored.
+    write_text(
+        &path,
+        r#"{ "workspace": { "includePaths": ["rtl", " ip "], "filelist": " files.f " } }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none(), "{:?}", report.warning);
+    assert_eq!(
+        report.effective.workspace,
+        WorkspaceSettings {
+            include_paths: vec!["rtl".to_string(), "ip".to_string()],
+            filelist: "files.f".to_string(),
+        }
+    );
+
+    // One invalid workspace field preserves the valid sibling with a warning.
+    write_text(
+        &path,
+        r#"{ "workspace": { "includePaths": "bad", "filelist": "good.f" } }"#,
+    );
+    let report = load_config_report(&path);
+    let warning = report.warning.expect("workspace warning");
+    assert!(warning.contains("workspace.includePaths"), "{warning}");
+    assert!(report.effective.workspace.include_paths.is_empty());
+    assert_eq!(report.effective.workspace.filelist, "good.f");
+    assert_eq!(report.persisted_config.workspace.include_paths, None);
+    assert_eq!(
+        report.persisted_config.workspace.filelist.as_deref(),
+        Some("good.f")
+    );
+
+    write_text(
+        &path,
+        r#"{ "workspace": { "includePaths": ["valid"], "filelist": "   " } }"#,
+    );
+    let report = load_config_report(&path);
+    let warning = report.warning.expect("filelist warning");
+    assert!(warning.contains("workspace.filelist"), "{warning}");
+    assert_eq!(report.effective.workspace.include_paths, vec!["valid".to_string()]);
+    assert_eq!(report.effective.workspace.filelist, "");
+
+    // Unknown workspace keys are tolerated on read without discarding valid keys.
+    write_text(
+        &path,
+        r#"{ "workspace": { "includePaths": ["ok"], "filelist": "a.f", "unknown": 1 } }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none(), "{:?}", report.warning);
+    assert_eq!(report.effective.workspace.include_paths, vec!["ok".to_string()]);
+    assert_eq!(report.effective.workspace.filelist, "a.f");
+}
+
+#[test]
+fn test_refactor_feature_config_compatibility() {
+    let dir = TempDir::new("config-refactor-compat");
+    let path = dir.join("config.json");
+
+    let canonical = AppConfig::default().to_json_value();
+    assert_eq!(canonical["features"]["refactor"], true);
+    assert_eq!(canonical["features"].as_object().unwrap().len(), 7);
+
+    // Legacy 3/4/5-switch payloads omit refactor => true, no strict error.
+    let legacy3 = json!({
+        "format": { "indentWidth": 4, "useTabs": false },
+        "features": { "semanticTokens": true, "completion": true, "formatting": true },
+        "dialect": { "mode": "auto" }
+    });
+    let parsed = AppConfig::parse_strict_value(&legacy3).expect("legacy 3");
+    assert!(parsed.features.refactor);
+    let mut legacy5 = legacy3.clone();
+    legacy5["features"]["diagnostics"] = json!(true);
+    legacy5["features"]["navigation"] = json!(false);
+    let parsed = AppConfig::parse_strict_value(&legacy5).expect("legacy 5");
+    assert!(parsed.features.refactor);
+    assert_eq!(parsed.to_json_value()["features"]["refactor"], true);
+
+    // Explicit booleans accepted; non-booleans reject with exact field path.
+    for v in [true, false] {
+        let mut p = legacy3.clone();
+        p["features"]["refactor"] = json!(v);
+        let parsed = AppConfig::parse_strict_value(&p).unwrap();
+        assert_eq!(parsed.features.refactor, v);
+    }
+    for bad in [json!("true"), json!(1), json!(null), json!([])] {
+        let mut p = legacy3.clone();
+        p["features"]["refactor"] = bad.clone();
+        let err = AppConfig::parse_strict_value(&p).expect_err("bad refactor");
+        assert!(
+            err.fields.contains(&"features.refactor".to_string()),
+            "bad {bad}: {:?}",
+            err.fields
+        );
+    }
+
+    // Disk missing refactor: defaults true silently.
+    write_text(
+        &path,
+        r#"{ "features": { "semanticTokens": true, "completion": true, "formatting": true, "diagnostics": true, "navigation": true } }"#,
+    );
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none(), "{:?}", report.warning);
+    assert!(report.effective.features.refactor);
+    assert_eq!(report.persisted_config.features.refactor, None);
+
+    // Invalid refactor warns and falls back to true preserving valid siblings.
+    write_text(
+        &path,
+        r#"{ "features": { "semanticTokens": false, "completion": true, "formatting": true, "diagnostics": true, "navigation": false, "refactor": "yes" } }"#,
+    );
+    let report = load_config_report(&path);
+    let warning = report.warning.expect("refactor warning");
+    assert!(warning.contains("features.refactor"), "{warning}");
+    assert!(report.effective.features.refactor);
+    assert!(!report.effective.features.semantic_tokens);
+    assert!(!report.effective.features.navigation);
+    assert_eq!(report.persisted_config.features.refactor, None);
+
+    // Explicit valid disk false is honored.
+    write_text(&path, r#"{ "features": { "refactor": false } }"#);
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none());
+    assert!(!report.effective.features.refactor);
+    assert_eq!(report.persisted_config.features.refactor, Some(false));
+}
+
+#[test]
+fn test_navigation_and_workspace_helpers_round_trip_write() {
+    let dir = TempDir::new("config-nav-roundtrip");
+    let path = dir.join("config.json");
+    let cfg = AppConfig {
+        workspace: WorkspaceSettings {
+            include_paths: vec!["rtl/inc".to_string(), "ip".to_string()],
+            filelist: "files.f".to_string(),
+        },
+        ..AppConfig::default()
+    };
+    save_config_atomic(&path, &cfg).unwrap();
+    let report = load_config_report(&path);
+    assert!(report.warning.is_none());
+    assert_eq!(report.effective, cfg);
+    let parsed = AppConfig::parse_strict_json(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(parsed, cfg);
+    assert_eq!(
+        parsed.to_json_value()["workspace"],
+        json!({ "includePaths": ["rtl/inc", "ip"], "filelist": "files.f" })
+    );
+}
+
+#[test]
 fn test_persisted_config_helpers_and_path_resolution() {
     let p = PersistedConfig {
         format: PersistedFormat {
             indent_width: Some(5),
             use_tabs: Some(true),
+            align_ports: None,
+            align_assignments: None,
+            space_around_operators: None,
         },
         features: PersistedFeatures {
             semantic_tokens: Some(false),
+            semantic_tokens_enhanced: None,
             completion: Some(true),
             formatting: Some(false),
+            diagnostics: Some(false),
+            navigation: Some(false),
+            refactor: Some(false),
         },
         dialect_mode: Some(DialectMode::Verilog),
+        workspace: verilog_lang_server::config::PersistedWorkspace {
+            include_paths: Some(vec!["rtl/inc".to_string()]),
+            filelist: Some("filelist.f".to_string()),
+        },
     };
     let eff = p.to_app_config();
     assert_eq!(eff.format.indent_width, 5);
@@ -632,6 +1099,20 @@ fn test_persisted_config_helpers_and_path_resolution() {
     assert!(!eff.features.semantic_tokens);
     assert!(eff.features.completion);
     assert!(!eff.features.formatting);
+    assert!(!eff.features.diagnostics);
+    assert!(!eff.features.navigation);
+    assert!(!eff.features.refactor);
+    assert_eq!(eff.workspace.include_paths, vec!["rtl/inc".to_string()]);
+    assert_eq!(eff.workspace.filelist, "filelist.f");
+    assert!(!p.navigation_enabled());
+    assert!(!p.refactor_enabled());
+    assert_eq!(
+        p.effective_workspace(),
+        verilog_lang_server::config::WorkspaceSettings {
+            include_paths: vec!["rtl/inc".to_string()],
+            filelist: "filelist.f".to_string(),
+        }
+    );
     assert_eq!(eff.dialect_mode, DialectMode::Verilog);
     assert_eq!(
         p.effective_dialect(Dialect::SystemVerilog),

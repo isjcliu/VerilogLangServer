@@ -1,9 +1,44 @@
-use lsp_types::TextEdit;
+use lsp_types::{Position, Range, TextEdit};
 
 use crate::config::FormatConfig;
 use crate::dialect::Dialect;
 use crate::lexer::{lex, Token, TokenKind};
-use crate::position::LineIndex;
+use crate::parser::scan_verilog_number_end;
+use crate::position::{utf16_len, LineIndex};
+
+/// Extended formatting configuration for Phase 4 advanced options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedFormatConfig {
+    pub indent_width: u32,
+    pub use_tabs: bool,
+    pub align_ports: bool,
+    pub align_assignments: bool,
+    pub space_around_operators: bool,
+}
+
+impl Default for ExtendedFormatConfig {
+    fn default() -> Self {
+        Self {
+            indent_width: crate::config::DEFAULT_INDENT_WIDTH,
+            use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
+        }
+    }
+}
+
+impl From<FormatConfig> for ExtendedFormatConfig {
+    fn from(value: FormatConfig) -> Self {
+        Self {
+            indent_width: value.indent_width,
+            use_tabs: value.use_tabs,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
@@ -364,4 +399,1794 @@ pub fn format_document(text: &str, dialect: Dialect, config: FormatConfig) -> Ve
         range: line_index.full_range(text),
         new_text,
     }]
+}
+
+fn line_index_for_offset(lines: &[PhysicalLine], offset: usize) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = lines.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if lines[mid].end <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo.min(lines.len().saturating_sub(1)))
+}
+
+/// Protect every physical line touched by a multiline Verilog attribute
+/// `(* ... *)` (or an unclosed attribute) from advanced formatting passes.
+/// Sensitivity wildcards `@(*)` / `@( * )` are not attributes.
+fn mark_multiline_attributes(
+    tokens: &[Token],
+    text: &str,
+    lines: &[PhysicalLine],
+    protected: &mut [bool],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let n = tokens.len();
+    let mut i = 0usize;
+    let mut prev_sig: Option<&str> = None;
+    while i < n {
+        let tok = &tokens[i];
+        if matches!(
+            tok.kind,
+            TokenKind::Whitespace
+                | TokenKind::Newline
+                | TokenKind::LineComment
+                | TokenKind::BlockComment { .. }
+        ) {
+            i += 1;
+            continue;
+        }
+        let slice = tok.slice(text);
+        if slice == "(" && i + 1 < n {
+            let next = &tokens[i + 1];
+            let next_slice = next.slice(text);
+            if next_slice == "*" && tok.end == next.start && prev_sig != Some("@") {
+                let mut close_end = None;
+                let mut j = i + 2;
+                while j + 1 < n {
+                    let a = &tokens[j];
+                    let b = &tokens[j + 1];
+                    if a.slice(text) == "*" && b.slice(text) == ")" && a.end == b.start {
+                        close_end = Some((j, b.end));
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some((close_idx, end_byte)) = close_end {
+                    let start_line =
+                        line_index_for_offset(lines, tok.start).unwrap_or(0);
+                    let end_line = line_index_for_offset(
+                        lines,
+                        end_byte.saturating_sub(1).max(tok.start),
+                    )
+                    .unwrap_or(lines.len() - 1);
+                    if end_line > start_line {
+                        for flag in protected
+                            .iter_mut()
+                            .take(end_line + 1)
+                            .skip(start_line)
+                        {
+                            *flag = true;
+                        }
+                    }
+                    i = close_idx + 2;
+                    prev_sig = Some(")");
+                    continue;
+                } else {
+                    // Unclosed attribute: conservatively protect from its line
+                    // through the end of the document.
+                    let start_line =
+                        line_index_for_offset(lines, tok.start).unwrap_or(0);
+                    for flag in protected.iter_mut().skip(start_line) {
+                        *flag = true;
+                    }
+                    break;
+                }
+            }
+        }
+        prev_sig = Some(slice);
+        i += 1;
+    }
+}
+
+/// Extended formatting with optional operator spacing and alignment passes.
+///
+/// The fixed pass order is:
+/// global safety scan -> leading indentation -> `space_around_operators`
+/// -> `align_ports` -> `align_assignments`.
+pub fn format_text_detailed_extended(
+    text: &str,
+    dialect: Dialect,
+    config: ExtendedFormatConfig,
+) -> FormatResult {
+    if text.is_empty() {
+        return FormatResult::unchanged(text);
+    }
+
+    let tokens = lex(text, dialect);
+
+    // Global safety pass identical to the legacy R1 formatter.
+    for tok in &tokens {
+        match tok.kind {
+            TokenKind::BlockComment { closed: false }
+            | TokenKind::StringLiteral { closed: false } => return FormatResult::aborted(text),
+            TokenKind::DirectiveLine | TokenKind::MacroName => {
+                if is_conditional_directive(tok.slice(text)) {
+                    return FormatResult::aborted(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let lines = split_physical_lines(text);
+    let mut preserve = vec![false; lines.len()];
+    let mut transform_protected = vec![false; lines.len()];
+    let mut line_tokens: Vec<Vec<Token>> = vec![Vec::new(); lines.len()];
+
+    let mut line_idx = 0usize;
+    for tok in &tokens {
+        if tok.kind == TokenKind::Newline {
+            continue;
+        }
+        while line_idx + 1 < lines.len() && lines[line_idx].end <= tok.start {
+            line_idx += 1;
+        }
+        let start_line = line_idx;
+        let mut end_line = start_line;
+        while end_line + 1 < lines.len() && lines[end_line + 1].start < tok.end {
+            end_line += 1;
+        }
+
+        match tok.kind {
+            TokenKind::DirectiveLine => {
+                for p in start_line..=end_line {
+                    preserve[p] = true;
+                    transform_protected[p] = true;
+                }
+            }
+            TokenKind::BlockComment { .. } | TokenKind::StringLiteral { .. } => {
+                if end_line > start_line {
+                    for p in (start_line + 1)..=end_line {
+                        preserve[p] = true;
+                        transform_protected[p] = true;
+                    }
+                }
+                line_tokens[start_line].push(*tok);
+            }
+            _ => line_tokens[start_line].push(*tok),
+        }
+        if end_line > start_line {
+            for p in start_line..=end_line {
+                transform_protected[p] = true;
+            }
+        }
+    }
+    mark_multiline_attributes(&tokens, text, &lines, &mut transform_protected);
+
+    let has_code: Vec<bool> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| {
+            line_tokens[idx].iter().any(|t| {
+                !matches!(
+                    t.kind,
+                    TokenKind::Whitespace
+                        | TokenKind::Newline
+                        | TokenKind::LineComment
+                        | TokenKind::BlockComment { .. }
+                )
+            })
+        })
+        .collect();
+
+    let mut stack: Vec<BlockKind> = Vec::new();
+    let mut indented: Vec<String> = Vec::with_capacity(lines.len());
+
+    for (idx, line) in lines.iter().enumerate() {
+        let content = &text[line.start..line.content_end];
+        let first_non_ws = content
+            .bytes()
+            .position(|b| b != b' ' && b != b'\t');
+
+        let Some(first_non_ws) = first_non_ws else {
+            indented.push(content.to_string());
+            continue;
+        };
+
+        if !has_code[idx] {
+            indented.push(content.to_string());
+            continue;
+        }
+
+        let depth_before = stack.len();
+        let mut leading_closers = 0usize;
+        let mut seen_non_closer = false;
+        for tok in &line_tokens[idx] {
+            if matches!(
+                tok.kind,
+                TokenKind::Whitespace
+                    | TokenKind::Newline
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment { .. }
+            ) {
+                continue;
+            }
+            let action = if tok.kind == TokenKind::Keyword {
+                classify_block_keyword(tok.slice(text))
+            } else {
+                None
+            };
+            match action {
+                Some(BlockAction::Close(kind)) => {
+                    if !seen_non_closer {
+                        leading_closers += 1;
+                    }
+                    if stack.pop() != Some(kind) {
+                        return FormatResult::aborted(text);
+                    }
+                }
+                Some(BlockAction::Open(kind)) => {
+                    seen_non_closer = true;
+                    stack.push(kind);
+                }
+                None => {
+                    seen_non_closer = true;
+                }
+            }
+        }
+
+        if preserve[idx] {
+            indented.push(content.to_string());
+            continue;
+        }
+
+        let Some(line_depth) = depth_before.checked_sub(leading_closers) else {
+            return FormatResult::aborted(text);
+        };
+        let mut out_line = String::with_capacity(content.len() + 8);
+        if config.use_tabs {
+            for _ in 0..line_depth {
+                out_line.push('\t');
+            }
+        } else {
+            let spaces = line_depth * config.indent_width as usize;
+            for _ in 0..spaces {
+                out_line.push(' ');
+            }
+        }
+        out_line.push_str(&content[first_non_ws..]);
+        indented.push(out_line);
+    }
+
+    if !stack.is_empty() {
+        return FormatResult::aborted(text);
+    }
+
+    // (2) operator spacing
+    if config.space_around_operators {
+        for idx in 0..indented.len() {
+            if !has_code[idx] || transform_protected[idx] {
+                continue;
+            }
+            if let Some(new_line) = space_around_operators_line(&indented[idx]) {
+                indented[idx] = new_line;
+            }
+        }
+    }
+
+    // (3) port alignment
+    if config.align_ports {
+        align_ports_lines(&mut indented, &transform_protected, &has_code, dialect);
+    }
+
+    // (4) assignment alignment
+    if config.align_assignments {
+        align_assignment_lines(&mut indented, &transform_protected, &has_code, dialect);
+    }
+
+    let mut output = String::with_capacity(text.len() + 64);
+    for (idx, line) in lines.iter().enumerate() {
+        output.push_str(&indented[idx]);
+        output.push_str(&text[line.content_end..line.end]);
+    }
+
+    if output == text {
+        FormatResult::unchanged(text)
+    } else {
+        FormatResult::formatted(output)
+    }
+}
+
+pub fn format_text_extended(
+    text: &str,
+    dialect: Dialect,
+    config: ExtendedFormatConfig,
+) -> Option<String> {
+    let result = format_text_detailed_extended(text, dialect, config);
+    if result.changed {
+        Some(result.formatted)
+    } else {
+        None
+    }
+}
+
+pub fn format_document_extended(
+    text: &str,
+    dialect: Dialect,
+    config: ExtendedFormatConfig,
+) -> Vec<TextEdit> {
+    let result = format_text_detailed_extended(text, dialect, config);
+    if !result.changed {
+        return Vec::new();
+    }
+    let line_index = LineIndex::new(text);
+    vec![TextEdit {
+        range: line_index.full_range(text),
+        new_text: result.formatted,
+    }]
+}
+
+/// Format the complete lines covered by `range` and return one exact TextEdit.
+/// Range validity is checked by callers as well; invalid ranges yield no edits.
+pub fn format_range_extended(
+    text: &str,
+    dialect: Dialect,
+    config: ExtendedFormatConfig,
+    range: Range,
+) -> Vec<TextEdit> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let index = LineIndex::new(text);
+    if index.position_to_byte(text, range.start).is_none()
+        || index.position_to_byte(text, range.end).is_none()
+    {
+        return Vec::new();
+    }
+    if range.start.line > range.end.line
+        || (range.start.line == range.end.line && range.start.character > range.end.character)
+    {
+        return Vec::new();
+    }
+
+    let orig_lines = split_physical_lines(text);
+    // Empty selection on the synthetic line after a trailing newline.
+    if range.start == range.end
+        && range.start.character == 0
+        && range.start.line as usize == orig_lines.len()
+    {
+        return Vec::new();
+    }
+
+    let result = format_text_detailed_extended(text, dialect, config);
+    if result.status != FormatStatus::Formatted {
+        return Vec::new();
+    }
+
+    if orig_lines.is_empty() {
+        return Vec::new();
+    }
+    let start_line = range.start.line as usize;
+    let end_line = if range.end.character == 0 && range.end.line > range.start.line {
+        (range.end.line as usize) - 1
+    } else {
+        (range.end.line as usize).min(orig_lines.len() - 1)
+    };
+    if start_line >= orig_lines.len() || start_line > end_line {
+        return Vec::new();
+    }
+
+    let new_lines = split_physical_lines(&result.formatted);
+    if new_lines.len() != orig_lines.len() {
+        return Vec::new();
+    }
+    let new_start = new_lines[start_line].start;
+    let new_end = new_lines[end_line].content_end;
+    let new_text = result.formatted[new_start..new_end].to_string();
+
+    let orig_start = orig_lines[start_line].start;
+    let orig_end = orig_lines[end_line].content_end;
+    if new_text == text[orig_start..orig_end] {
+        return Vec::new();
+    }
+    let end_utf16 = utf16_len(&text[orig_lines[end_line].start..orig_lines[end_line].content_end]);
+    vec![TextEdit {
+        range: Range::new(
+            Position::new(start_line as u32, 0),
+            Position::new(end_line as u32, end_utf16),
+        ),
+        new_text,
+    }]
+}
+
+// ---------------------------------------------------------------------------
+// Operator spacing pass
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpTokKind {
+    Ws,
+    Comment,
+    Attribute,
+    StringLit,
+    Escaped,
+    Macro,
+    System,
+    Number,
+    Ident,
+    Punct,
+    ProtectedOp,
+    CandidateOp,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpTok<'a> {
+    kind: OpTokKind,
+    text: &'a str,
+}
+
+fn is_ident_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+const PROTECTED_MULTI_OPS: &[&str] = &[
+    "|->", "|=>", "<->", "==?", "!=?", "&&&", "~&", "~|", "~^", "^~", "**", "++", "--",
+    "->", "::", "+:", "-:", ".*",
+];
+
+const CANDIDATE_MULTI_OPS: &[&str] = &[
+    "<<<=", ">>>=", "===", "!==", "<<<", ">>>", "<<=", ">>=", "<=", ">=", "==", "!=", "&&",
+    "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+];
+
+const CANDIDATE_SINGLE_OPS: &[&str] = &["=", "+", "-", "*", "/", "%", "&", "|", "^", "~", "!"];
+
+fn match_at(bytes: &[u8], pos: usize, pat: &str) -> bool {
+    let p = pat.as_bytes();
+    pos + p.len() <= bytes.len() && &bytes[pos..pos + p.len()] == p
+}
+
+fn tokenize_operator_line(line: &str) -> Option<Vec<OpTok<'_>>> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    let mut prev_sig_text = String::new();
+    let mut in_attribute = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        if b == b' ' || b == b'\t' {
+            let start = i;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            toks.push(OpTok {
+                kind: OpTokKind::Ws,
+                text: &line[start..i],
+            });
+            continue;
+        }
+
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            toks.push(OpTok {
+                kind: OpTokKind::Comment,
+                text: &line[i..],
+            });
+            break;
+        }
+
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            if let Some(rel) = line[i + 2..].find("*/") {
+                i = i + 2 + rel + 2;
+                toks.push(OpTok {
+                    kind: OpTokKind::Comment,
+                    text: &line[start..i],
+                });
+                continue;
+            }
+            return None;
+        }
+
+        // Verilog attribute (* ... *), except @(*) / @ ( * ) wildcard sensitivity.
+        if b == b'(' && i + 1 < len && bytes[i + 1] == b'*' && prev_sig_text != "@" {
+            if in_attribute {
+                return None;
+            }
+            if let Some(rel) = line[i + 2..].find("*)") {
+                let end = i + 2 + rel + 2;
+                toks.push(OpTok {
+                    kind: OpTokKind::Attribute,
+                    text: &line[i..end],
+                });
+                i = end;
+                in_attribute = false;
+                continue;
+            }
+            return None;
+        }
+
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            toks.push(OpTok {
+                kind: OpTokKind::StringLit,
+                text: &line[start..i],
+            });
+            prev_sig_text.clear();
+            continue;
+        }
+
+        if b == b'\\' {
+            let start = i;
+            i += 1;
+            while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            let text = &line[start..i];
+            toks.push(OpTok {
+                kind: OpTokKind::Escaped,
+                text,
+            });
+            prev_sig_text = text.to_string();
+            continue;
+        }
+
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            if i < len && is_ident_start_byte(bytes[i]) {
+                i += 1;
+                while i < len && is_ident_continue_byte(bytes[i]) {
+                    i += 1;
+                }
+            }
+            let text = &line[start..i];
+            toks.push(OpTok {
+                kind: OpTokKind::Macro,
+                text,
+            });
+            prev_sig_text = text.to_string();
+            continue;
+        }
+
+        if b == b'$' {
+            let start = i;
+            i += 1;
+            if i < len && is_ident_continue_byte(bytes[i]) {
+                while i < len && is_ident_continue_byte(bytes[i]) {
+                    i += 1;
+                }
+            }
+            let text = &line[start..i];
+            let kind = if text.len() > 1 {
+                OpTokKind::System
+            } else {
+                OpTokKind::Other
+            };
+            toks.push(OpTok { kind, text });
+            if kind == OpTokKind::System {
+                prev_sig_text = text.to_string();
+            } else {
+                prev_sig_text = text.to_string();
+            }
+            continue;
+        }
+
+        if b.is_ascii_digit() || b == b'\'' {
+            if let Some(end) = scan_verilog_number_end(bytes, i) {
+                if end > i && end <= len && line.is_char_boundary(end) {
+                    let text = &line[i..end];
+                    toks.push(OpTok {
+                        kind: OpTokKind::Number,
+                        text,
+                    });
+                    i = end;
+                    prev_sig_text = text.to_string();
+                    continue;
+                }
+            }
+        }
+
+        if is_ident_start_byte(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_ident_continue_byte(bytes[i]) {
+                i += 1;
+            }
+            let text = &line[start..i];
+            toks.push(OpTok {
+                kind: OpTokKind::Ident,
+                text,
+            });
+            prev_sig_text = text.to_string();
+            continue;
+        }
+
+        // Longest protected operator match.
+        let mut matched = false;
+        for pat in PROTECTED_MULTI_OPS {
+            if match_at(bytes, i, pat) {
+                toks.push(OpTok {
+                    kind: OpTokKind::ProtectedOp,
+                    text: &line[i..i + pat.len()],
+                });
+                prev_sig_text = pat.to_string();
+                i += pat.len();
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        for pat in CANDIDATE_MULTI_OPS {
+            if match_at(bytes, i, pat) {
+                toks.push(OpTok {
+                    kind: OpTokKind::CandidateOp,
+                    text: &line[i..i + pat.len()],
+                });
+                prev_sig_text = pat.to_string();
+                i += pat.len();
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        for pat in CANDIDATE_SINGLE_OPS {
+            if match_at(bytes, i, pat) {
+                toks.push(OpTok {
+                    kind: OpTokKind::CandidateOp,
+                    text: &line[i..i + 1],
+                });
+                prev_sig_text = pat.to_string();
+                i += 1;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        let end = i + ch.len_utf8();
+        let text = &line[i..end];
+        toks.push(OpTok {
+            kind: OpTokKind::Punct,
+            text,
+        });
+        prev_sig_text = text.to_string();
+        i = end;
+    }
+
+    Some(toks)
+}
+
+fn is_operand_tok(kind: OpTokKind, text: &str) -> bool {
+    match kind {
+        OpTokKind::StringLit
+        | OpTokKind::Escaped
+        | OpTokKind::Macro
+        | OpTokKind::System
+        | OpTokKind::Number => true,
+        OpTokKind::Ident => !matches!(text, "return" | "assign"),
+        OpTokKind::Punct => matches!(text, ")" | "]" | "}"),
+        _ => false,
+    }
+}
+
+fn is_operator_context_tok(kind: OpTokKind, text: &str) -> bool {
+    match kind {
+        OpTokKind::CandidateOp | OpTokKind::ProtectedOp => true,
+        OpTokKind::Ident => matches!(text, "return" | "assign"),
+        OpTokKind::Punct => matches!(text, "(" | "[" | "{" | "," | ";" | "?" | ":" | "@" | "#"),
+        _ => false,
+    }
+}
+
+fn is_unary_capable(text: &str) -> bool {
+    matches!(text, "+" | "-" | "~" | "!" | "&" | "|" | "^")
+}
+
+fn is_binary_capable(text: &str) -> bool {
+    matches!(
+        text,
+        "<<<="
+            | ">>>="
+            | "==="
+            | "!=="
+            | "<<<"
+            | ">>>"
+            | "<<="
+            | ">>="
+            | "<="
+            | ">="
+            | "=="
+            | "!="
+            | "&&"
+            | "||"
+            | "<<"
+            | ">>"
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "="
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "&"
+            | "|"
+            | "^"
+    )
+}
+
+fn is_unary_reduction_op(text: &str) -> bool {
+    matches!(text, "~&" | "~|" | "~^" | "^~")
+}
+
+/// True when concatenating `left` and `right` without whitespace would be
+/// consumed by the lossless lexer as a longer single operator/comment token.
+fn concat_forms_longer_token(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let mut combined = String::with_capacity(left.len() + right.len());
+    combined.push_str(left);
+    combined.push_str(right);
+    for pat in PROTECTED_MULTI_OPS
+        .iter()
+        .chain(CANDIDATE_MULTI_OPS.iter())
+        .chain(["//", "/*"].iter())
+    {
+        if pat.len() > left.len() && pat.starts_with(left) && combined.starts_with(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_significant_text<'a>(toks: &'a [OpTok<'a>], after_idx: usize) -> Option<&'a str> {
+    let mut j = after_idx + 1;
+    while j < toks.len() {
+        if toks[j].kind != OpTokKind::Ws {
+            return Some(toks[j].text);
+        }
+        j += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpAction {
+    Binary { prev_escaped: bool },
+    UnaryAdjacent { preserve_space: bool },
+}
+
+fn space_around_operators_line(line: &str) -> Option<String> {
+    let toks = tokenize_operator_line(line)?;
+
+    // Conservative parenthesis/bracket balance check; unbalanced lines are
+    // left completely untouched by the operator-spacing pass.
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut brace_depth = 0i32;
+    for tok in &toks {
+        if tok.kind == OpTokKind::Punct {
+            match tok.text {
+                "(" => paren_depth += 1,
+                ")" => paren_depth -= 1,
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth -= 1,
+                "{" => brace_depth += 1,
+                "}" => brace_depth -= 1,
+                _ => {}
+            }
+            if paren_depth < 0 || bracket_depth < 0 || brace_depth < 0 {
+                return None;
+            }
+        }
+    }
+    if paren_depth != 0 || bracket_depth != 0 || brace_depth != 0 {
+        return None;
+    }
+
+    let mut actions: Vec<Option<OpAction>> = vec![None; toks.len()];
+    let mut prev_sig: Option<(OpTokKind, &str)> = None;
+
+    for (idx, tok) in toks.iter().enumerate() {
+        if matches!(
+            tok.kind,
+            OpTokKind::Ws | OpTokKind::Comment | OpTokKind::Attribute
+        ) {
+            continue;
+        }
+        if tok.kind == OpTokKind::CandidateOp {
+            let prev_operand = prev_sig
+                .map(|(k, t)| is_operand_tok(k, t))
+                .unwrap_or(false);
+            let prev_operator_context = prev_sig
+                .map(|(k, t)| is_operator_context_tok(k, t))
+                .unwrap_or(true);
+            if is_binary_capable(tok.text) && prev_operand {
+                let prev_escaped = prev_sig
+                    .map(|(k, _)| k == OpTokKind::Escaped)
+                    .unwrap_or(false);
+                actions[idx] = Some(OpAction::Binary { prev_escaped });
+            } else if is_unary_capable(tok.text)
+                && (!prev_operand || prev_operator_context)
+            {
+                let preserve_space = next_significant_text(&toks, idx)
+                    .map(|right| concat_forms_longer_token(tok.text, right))
+                    .unwrap_or(false);
+                actions[idx] = Some(OpAction::UnaryAdjacent { preserve_space });
+            }
+        } else if tok.kind == OpTokKind::ProtectedOp && is_unary_reduction_op(tok.text) {
+            let prev_operand = prev_sig
+                .map(|(k, t)| is_operand_tok(k, t))
+                .unwrap_or(false);
+            let prev_operator_context = prev_sig
+                .map(|(k, t)| is_operator_context_tok(k, t))
+                .unwrap_or(true);
+            if !prev_operand || prev_operator_context {
+                let preserve_space = next_significant_text(&toks, idx)
+                    .map(|right| concat_forms_longer_token(tok.text, right))
+                    .unwrap_or(false);
+                actions[idx] = Some(OpAction::UnaryAdjacent { preserve_space });
+            }
+        }
+        prev_sig = Some((tok.kind, tok.text));
+    }
+
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut skip_ws = false;
+    let mut pending_space = false;
+    while i < toks.len() {
+        let tok = toks[i];
+        if skip_ws {
+            if tok.kind == OpTokKind::Ws {
+                i += 1;
+                continue;
+            }
+            skip_ws = false;
+        }
+        if pending_space {
+            if tok.kind == OpTokKind::Ws {
+                i += 1;
+                continue;
+            }
+            out.push(' ');
+            pending_space = false;
+        }
+        match actions[i] {
+            Some(OpAction::Binary { prev_escaped }) => {
+                if prev_escaped {
+                    if !out.ends_with(' ') && !out.ends_with('\t') {
+                        out.push(' ');
+                    }
+                } else {
+                    while out.ends_with(' ') || out.ends_with('\t') {
+                        out.pop();
+                    }
+                    out.push(' ');
+                }
+                out.push_str(tok.text);
+                let mut j = i + 1;
+                while j < toks.len() && toks[j].kind == OpTokKind::Ws {
+                    j += 1;
+                }
+                if j < toks.len() {
+                    out.push(' ');
+                }
+                i = j;
+                continue;
+            }
+            Some(OpAction::UnaryAdjacent { preserve_space }) => {
+                out.push_str(tok.text);
+                if preserve_space {
+                    pending_space = true;
+                } else {
+                    skip_ws = true;
+                }
+                i += 1;
+                continue;
+            }
+            None => {}
+        }
+        out.push_str(tok.text);
+        i += 1;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Port alignment pass
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortCtx {
+    ModulePorts,
+    InstancePorts,
+    Parameter,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModuleHeaderState {
+    seen_name: bool,
+    ports_opened: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstancePending {
+    None,
+    SawType,
+    SawTypeName,
+}
+
+struct PortContextScanner {
+    stack: Vec<PortCtx>,
+    header: Option<ModuleHeaderState>,
+    pending: InstancePending,
+    bracket_depth: i32,
+    prev_hash: bool,
+}
+
+impl PortContextScanner {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            header: None,
+            pending: InstancePending::None,
+            bracket_depth: 0,
+            prev_hash: false,
+        }
+    }
+
+    fn scan_line(&mut self, line: &str, dialect: Dialect) -> Option<PortCtx> {
+        let ctx_at_start = self.stack.last().copied();
+        let raw = lex(line, dialect);
+        for tok in raw {
+            if matches!(
+                tok.kind,
+                TokenKind::Whitespace
+                    | TokenKind::Newline
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment { .. }
+                    | TokenKind::DirectiveLine
+                    | TokenKind::StringLiteral { .. }
+            ) {
+                continue;
+            }
+            let text = tok.slice(line);
+            let is_hash = text == "#";
+            let is_ident = matches!(
+                tok.kind,
+                TokenKind::Identifier | TokenKind::EscapedIdentifier
+            ) || text.starts_with('\\');
+            let is_keyword = tok.kind == TokenKind::Keyword;
+
+            if text == "[" {
+                self.bracket_depth += 1;
+                self.prev_hash = false;
+                continue;
+            }
+            if text == "]" {
+                self.bracket_depth -= 1;
+                self.prev_hash = false;
+                continue;
+            }
+            if text == ")" {
+                let popped = self.stack.pop();
+                if let Some(ctx) = popped {
+                    let _ = ctx;
+                }
+                self.prev_hash = false;
+                continue;
+            }
+            if text == "(" {
+                let kind = if !self.stack.is_empty() {
+                    // Nested parentheses inside parameter overrides, port
+                    // lists or expressions must not disturb pending instance
+                    // detection or parameter/port context.
+                    PortCtx::Other
+                } else if self.prev_hash {
+                    if self.header.is_some()
+                        || self.pending == InstancePending::SawType
+                        || self.pending == InstancePending::SawTypeName
+                    {
+                        PortCtx::Parameter
+                    } else {
+                        PortCtx::Other
+                    }
+                } else if let Some(header) = self.header.as_mut() {
+                    if header.seen_name && !header.ports_opened && self.stack.is_empty() {
+                        header.ports_opened = true;
+                        PortCtx::ModulePorts
+                    } else {
+                        PortCtx::Other
+                    }
+                } else if self.pending == InstancePending::SawTypeName {
+                    self.pending = InstancePending::None;
+                    PortCtx::InstancePorts
+                } else {
+                    self.pending = InstancePending::None;
+                    PortCtx::Other
+                };
+                self.stack.push(kind);
+                self.prev_hash = false;
+                continue;
+            }
+
+            if matches!(text, "module" | "macromodule") && is_keyword {
+                if self.header.is_none() && self.stack.is_empty() {
+                    self.header = Some(ModuleHeaderState {
+                        seen_name: false,
+                        ports_opened: false,
+                    });
+                    self.pending = InstancePending::None;
+                    self.prev_hash = false;
+                    continue;
+                }
+            }
+
+            if let Some(header) = self.header.as_mut() {
+                if header.seen_name == false && is_ident {
+                    header.seen_name = true;
+                }
+                if text == ";" && self.stack.is_empty() {
+                    self.header = None;
+                    self.pending = InstancePending::None;
+                    self.prev_hash = false;
+                    continue;
+                }
+                self.prev_hash = is_hash;
+                continue;
+            }
+
+            if self.stack.is_empty() && self.bracket_depth == 0 {
+                if text == ";" || text == "," {
+                    self.pending = InstancePending::None;
+                } else if is_keyword && text != "module" && text != "macromodule" {
+                    self.pending = InstancePending::None;
+                } else if is_ident && !self.prev_hash {
+                    self.pending = match self.pending {
+                        InstancePending::None => InstancePending::SawType,
+                        InstancePending::SawType => InstancePending::SawTypeName,
+                        InstancePending::SawTypeName => InstancePending::SawType,
+                    };
+                } else if !is_hash && !text.is_empty() {
+                    // Other punctuation/operators break an instance prefix.
+                    self.pending = InstancePending::None;
+                }
+            }
+            self.prev_hash = is_hash;
+        }
+        ctx_at_start
+    }
+}
+
+fn compute_port_contexts(
+    lines: &[String],
+    has_code: &[bool],
+    dialect: Dialect,
+) -> Vec<Option<PortCtx>> {
+    let mut scanner = PortContextScanner::new();
+    let mut out = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if !has_code[idx] {
+            out.push(scanner.stack.last().copied());
+            continue;
+        }
+        out.push(scanner.scan_line(line, dialect));
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+enum PortLineMatch {
+    Named {
+        indent_len: usize,
+        port_name_end: usize,
+        open_paren: usize,
+        name_chars: usize,
+        escaped: bool,
+    },
+    Ansi {
+        prefix_start: usize,
+        prefix_end: usize,
+        name_start: usize,
+        prefix_chars: usize,
+    },
+}
+
+impl PortLineMatch {
+    fn kind(&self) -> u8 {
+        match self {
+            PortLineMatch::Named { .. } => 0,
+            PortLineMatch::Ansi { .. } => 1,
+        }
+    }
+}
+
+fn find_matching_paren_line(line: &str, open: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if open >= len || bytes[open] != b'(' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            return None;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let rel = line[i + 2..].find("*/")?;
+            i = i + 2 + rel + 2;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            i += 1;
+            while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_named_port_line(line: &str) -> Option<PortLineMatch> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let indent_len = i;
+    if i >= len || bytes[i] != b'.' {
+        return None;
+    }
+    i += 1;
+    if i >= len || bytes[i] == b'*' {
+        return None;
+    }
+    let name_start = i;
+    let escaped;
+    if bytes[i] == b'\\' {
+        i += 1;
+        let body_start = i;
+        while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i == body_start {
+            return None;
+        }
+        escaped = true;
+    } else if is_ident_start_byte(bytes[i]) {
+        i += 1;
+        while i < len && is_ident_continue_byte(bytes[i]) {
+            i += 1;
+        }
+        escaped = false;
+    } else {
+        return None;
+    }
+    let name_end = i;
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'(' {
+        return None;
+    }
+    let open_paren = i;
+    let close = find_matching_paren_line(line, open_paren)?;
+    i = close + 1;
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < len && bytes[i] == b',' {
+        i += 1;
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    if i < len {
+        if bytes[i..].starts_with(b"//") {
+            // Rest of the line is a trailing comment.
+        } else if bytes[i..].starts_with(b"/*") {
+            let rel = line[i + 2..].find("*/")?;
+            i = i + 2 + rel + 2;
+            while i < len && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i != len {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(PortLineMatch::Named {
+        indent_len,
+        port_name_end: name_end,
+        open_paren,
+        name_chars: line[name_start..name_end].chars().count(),
+        escaped,
+    })
+}
+
+fn is_plain_assignment_eq(line: &str, pos: usize) -> bool {
+    let bytes = line.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'=' {
+        return false;
+    }
+    let next = bytes.get(pos + 1).copied();
+    if matches!(next, Some(b'=') | Some(b'>') | Some(b'?')) {
+        return false;
+    }
+    if let Some(prev) = pos.checked_sub(1).and_then(|p| bytes.get(p).copied()) {
+        if matches!(
+            prev,
+            b'=' | b'!' | b'>' | b'<' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~'
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_ansi_port_line(line: &str, dialect: Dialect) -> Option<PortLineMatch> {
+    let raw = lex(line, dialect);
+    let code: Vec<Token> = raw
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace
+                    | TokenKind::Newline
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment { .. }
+                    | TokenKind::DirectiveLine
+            )
+        })
+        .collect();
+    if code.len() < 2 {
+        return None;
+    }
+    let first_text = code[0].slice(line);
+    if !matches!(first_text, "input" | "output" | "inout") {
+        return None;
+    }
+    // Direction must be the first non-whitespace text on the line.
+    if line[..code[0].start]
+        .bytes()
+        .any(|b| b != b' ' && b != b'\t')
+    {
+        return None;
+    }
+    let prefix_start = code[0].start;
+    let mut decl_end = code.len();
+    if decl_end > 1 && code[decl_end - 1].slice(line) == "," {
+        decl_end -= 1;
+    }
+    if decl_end <= 1 {
+        return None;
+    }
+
+    // Ignore a top-level default initializer `= expr`.
+    let mut sq_depth = 0i32;
+    let mut par_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut eq_idx: Option<usize> = None;
+    for idx in 1..decl_end {
+        let tok = code[idx];
+        let txt = tok.slice(line);
+        match txt {
+            "[" => sq_depth += 1,
+            "]" => sq_depth -= 1,
+            "(" => par_depth += 1,
+            ")" => par_depth -= 1,
+            "{" => brace_depth += 1,
+            "}" => brace_depth -= 1,
+            "," if sq_depth == 0 && par_depth == 0 && brace_depth == 0 => return None,
+            "=" if sq_depth == 0 && par_depth == 0 && brace_depth == 0 => {
+                if is_plain_assignment_eq(line, tok.start) {
+                    eq_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if sq_depth < 0 || par_depth < 0 || brace_depth < 0 {
+            return None;
+        }
+    }
+    let mut name_limit = eq_idx.unwrap_or(decl_end);
+    if name_limit <= 1 {
+        return None;
+    }
+
+    // Strip trailing unpacked dimension groups `[...]` after the port name.
+    loop {
+        if name_limit <= 1 {
+            return None;
+        }
+        if code[name_limit - 1].slice(line) != "]" {
+            break;
+        }
+        let mut depth = 0i32;
+        let mut found_open = None;
+        let mut k = name_limit;
+        while k > 1 {
+            k -= 1;
+            let txt = code[k].slice(line);
+            if txt == "]" {
+                depth += 1;
+            } else if txt == "[" {
+                depth -= 1;
+                if depth == 0 {
+                    found_open = Some(k);
+                    break;
+                }
+            }
+        }
+        let open = found_open?;
+        if open <= 1 {
+            return None;
+        }
+        name_limit = open;
+    }
+
+    let name_idx = name_limit - 1;
+    if name_idx == 0 {
+        return None;
+    }
+    let name_tok = code[name_idx];
+    if !matches!(
+        name_tok.kind,
+        TokenKind::Identifier | TokenKind::EscapedIdentifier
+    ) {
+        return None;
+    }
+    let name_start = name_tok.start;
+    if name_start <= prefix_start {
+        return None;
+    }
+    let prefix_raw = &line[prefix_start..name_start];
+    let prefix_trimmed = prefix_raw.trim_end_matches([' ', '\t']);
+    if prefix_trimmed.is_empty() {
+        return None;
+    }
+    let prefix_end = prefix_start + prefix_trimmed.len();
+    Some(PortLineMatch::Ansi {
+        prefix_start,
+        prefix_end,
+        name_start,
+        prefix_chars: prefix_trimmed.chars().count(),
+    })
+}
+
+fn align_ports_lines(
+    lines: &mut [String],
+    protected: &[bool],
+    has_code: &[bool],
+    dialect: Dialect,
+) {
+    let contexts = compute_port_contexts(lines, has_code, dialect);
+    let mut matches: Vec<Option<PortLineMatch>> = vec![None; lines.len()];
+    for idx in 0..lines.len() {
+        if protected[idx] || !has_code[idx] {
+            continue;
+        }
+        matches[idx] = match contexts[idx] {
+            Some(PortCtx::InstancePorts) => parse_named_port_line(&lines[idx]),
+            Some(PortCtx::ModulePorts) => parse_ansi_port_line(&lines[idx], dialect),
+            _ => None,
+        };
+    }
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some(first) = matches[i].as_ref() else {
+            i += 1;
+            continue;
+        };
+        let kind = first.kind();
+        let indent_len = match first {
+            PortLineMatch::Named { indent_len, .. } => *indent_len,
+            PortLineMatch::Ansi { prefix_start, .. } => *prefix_start,
+        };
+        let indent_string = lines[i][..indent_len].to_string();
+        let mut j = i + 1;
+        while j < lines.len() {
+            let Some(m) = matches[j].as_ref() else {
+                break;
+            };
+            if m.kind() != kind {
+                break;
+            }
+            let m_indent_len = match m {
+                PortLineMatch::Named { indent_len, .. } => *indent_len,
+                PortLineMatch::Ansi { prefix_start, .. } => *prefix_start,
+            };
+            if m_indent_len != indent_len || lines[j][..m_indent_len] != indent_string {
+                break;
+            }
+            j += 1;
+        }
+
+        if j - i >= 2 {
+            match kind {
+                0 => {
+                    let mut max_chars = 0usize;
+                    for m in matches[i..j].iter().flatten() {
+                        if let PortLineMatch::Named { name_chars, .. } = m {
+                            max_chars = max_chars.max(*name_chars);
+                        }
+                    }
+                    for idx in i..j {
+                        if let Some(PortLineMatch::Named {
+                            port_name_end,
+                            open_paren,
+                            name_chars,
+                            escaped,
+                            ..
+                        }) = matches[idx]
+                        {
+                            let mut padding = max_chars.saturating_sub(name_chars);
+                            if escaped && padding == 0 {
+                                padding = 1;
+                            }
+                            let mut new_line =
+                                String::with_capacity(lines[idx].len() + padding);
+                            new_line.push_str(&lines[idx][..port_name_end]);
+                            for _ in 0..padding {
+                                new_line.push(' ');
+                            }
+                            new_line.push_str(&lines[idx][open_paren..]);
+                            lines[idx] = new_line;
+                        }
+                    }
+                }
+                _ => {
+                    let mut max_prefix = 0usize;
+                    for m in matches[i..j].iter().flatten() {
+                        if let PortLineMatch::Ansi { prefix_chars, .. } = m {
+                            max_prefix = max_prefix.max(*prefix_chars);
+                        }
+                    }
+                    for offset in 0..(j - i) {
+                        let idx = i + offset;
+                        if let Some(PortLineMatch::Ansi {
+                            prefix_start,
+                            prefix_end,
+                            name_start,
+                            prefix_chars,
+                        }) = matches[idx].clone()
+                        {
+                            let padding = max_prefix + 1 - prefix_chars;
+                            let mut new_line = String::new();
+                            new_line.push_str(&lines[idx][..prefix_start]);
+                            new_line.push_str(&lines[idx][prefix_start..prefix_end]);
+                            for _ in 0..padding {
+                                new_line.push(' ');
+                            }
+                            new_line.push_str(&lines[idx][name_start..]);
+                            lines[idx] = new_line;
+                        }
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Assignment alignment pass
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct AssignLineMatch {
+    indent_len: usize,
+    lhs_trim_end: usize,
+    lhs_chars: usize,
+    op_start: usize,
+    op_end: usize,
+}
+
+fn assignment_eq_span(line: &str, is_code: &[bool], pos: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'=' {
+        return None;
+    }
+    let next_code = pos + 1 < bytes.len() && is_code[pos + 1];
+    if next_code && matches!(bytes[pos + 1], b'=' | b'>' | b'?') {
+        return None;
+    }
+    let prev_code = pos > 0 && is_code[pos - 1];
+    if prev_code {
+        let prev = bytes[pos - 1];
+        if prev == b'<' {
+            let before = if pos >= 2 && is_code[pos - 2] {
+                Some(bytes[pos - 2])
+            } else {
+                None
+            };
+            if matches!(before, Some(b'<') | Some(b'=') | Some(b'>') | Some(b'!')) {
+                return None;
+            }
+            return Some((pos - 1, pos + 1));
+        }
+        if matches!(
+            prev,
+            b'=' | b'!' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~'
+        ) {
+            return None;
+        }
+    }
+    Some((pos, pos + 1))
+}
+
+fn analyze_assignment_line(
+    line: &str,
+    depth_start: i32,
+    dialect: Dialect,
+) -> (Option<AssignLineMatch>, i32) {
+    let bytes = line.as_bytes();
+    let mut is_code = vec![false; bytes.len()];
+    for tok in lex(line, dialect) {
+        if matches!(
+            tok.kind,
+            TokenKind::Whitespace
+                | TokenKind::Newline
+                | TokenKind::LineComment
+                | TokenKind::BlockComment { .. }
+                | TokenKind::StringLiteral { .. }
+                | TokenKind::EscapedIdentifier
+                | TokenKind::DirectiveLine
+        ) {
+            continue;
+        }
+        for p in tok.start..tok.end.min(bytes.len()) {
+            is_code[p] = true;
+        }
+    }
+
+    let mut first_code = None;
+    for (idx, is) in is_code.iter().enumerate() {
+        if *is {
+            first_code = Some(idx);
+            break;
+        }
+    }
+    let Some(first_code) = first_code else {
+        return (None, depth_start);
+    };
+    let mut word_end = first_code;
+    while word_end < bytes.len()
+        && is_code[word_end]
+        && (bytes[word_end].is_ascii_alphanumeric()
+            || bytes[word_end] == b'_'
+            || bytes[word_end] == b'$')
+    {
+        word_end += 1;
+    }
+    let first_word = &line[first_code..word_end];
+    let excluded_start = matches!(
+        first_word,
+        "for"
+            | "if"
+            | "else"
+            | "while"
+            | "case"
+            | "casex"
+            | "casez"
+            | "wait"
+            | "assert"
+            | "parameter"
+            | "localparam"
+    );
+
+    let mut depth = depth_start;
+    let mut semicolons = 0usize;
+    let mut top_ops: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if !is_code[pos] {
+            pos += 1;
+            continue;
+        }
+        match bytes[pos] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' => semicolons += 1,
+            b'=' if depth == 0 => {
+                if let Some(span) = assignment_eq_span(line, &is_code, pos) {
+                    top_ops.push(span);
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    let end_depth = depth;
+
+    if depth_start != 0
+        || end_depth != 0
+        || excluded_start
+        || semicolons > 1
+        || top_ops.len() != 1
+    {
+        return (None, end_depth);
+    }
+    let (op_start, op_end) = top_ops[0];
+
+    let mut indent_len = 0usize;
+    while indent_len < bytes.len() && matches!(bytes[indent_len], b' ' | b'\t') {
+        indent_len += 1;
+    }
+    if indent_len >= op_start {
+        return (None, end_depth);
+    }
+    let lhs_raw = &line[indent_len..op_start];
+    let lhs_trimmed = lhs_raw.trim_end_matches([' ', '\t']);
+    if lhs_trimmed.is_empty() {
+        return (None, end_depth);
+    }
+    let lhs_trim_end = indent_len + lhs_trimmed.len();
+    let lhs_chars = lhs_trimmed.chars().count();
+    (
+        Some(AssignLineMatch {
+            indent_len,
+            lhs_trim_end,
+            lhs_chars,
+            op_start,
+            op_end,
+        }),
+        end_depth,
+    )
+}
+
+fn align_assignment_lines(
+    lines: &mut [String],
+    protected: &[bool],
+    has_code: &[bool],
+    dialect: Dialect,
+) {
+    let mut matches: Vec<Option<AssignLineMatch>> = vec![None; lines.len()];
+    let mut depth = 0i32;
+    for idx in 0..lines.len() {
+        if !has_code[idx] {
+            matches[idx] = None;
+            continue;
+        }
+        if protected[idx] {
+            // Protected lines still update bracket depth using the same
+            // lexical rules so an outer multi-line construct disables
+            // alignment until it closes.
+            let (_, end_depth) = analyze_assignment_line(&lines[idx], depth, dialect);
+            depth = end_depth;
+            matches[idx] = None;
+            continue;
+        }
+        let (m, end_depth) = analyze_assignment_line(&lines[idx], depth, dialect);
+        depth = end_depth;
+        matches[idx] = m;
+    }
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some(first) = matches[i] else {
+            i += 1;
+            continue;
+        };
+        let indent_len = first.indent_len;
+        let indent_string = lines[i][..indent_len].to_string();
+        let mut j = i + 1;
+        while j < lines.len() {
+            let Some(m) = matches[j] else {
+                break;
+            };
+            if m.indent_len != indent_len || lines[j][..m.indent_len] != indent_string {
+                break;
+            }
+            j += 1;
+        }
+        if j - i >= 2 {
+            let mut max_lhs = 0usize;
+            for m in matches[i..j].iter().flatten() {
+                max_lhs = max_lhs.max(m.lhs_chars);
+            }
+            for idx in i..j {
+                if let Some(m) = matches[idx] {
+                    let padding = max_lhs + 1 - m.lhs_chars;
+                    let mut new_line = String::with_capacity(lines[idx].len() + padding);
+                    new_line.push_str(&lines[idx][..m.lhs_trim_end]);
+                    for _ in 0..padding {
+                        new_line.push(' ');
+                    }
+                    new_line.push_str(&lines[idx][m.op_start..m.op_end]);
+                    new_line.push_str(&lines[idx][m.op_end..]);
+                    lines[idx] = new_line;
+                }
+            }
+        }
+        i = j;
+    }
 }

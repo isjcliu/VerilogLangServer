@@ -1,25 +1,45 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
+    PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, Formatting, Initialize, Request as _, SemanticTokensFullRequest, Shutdown,
+    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest,
+    Initialize, PrepareRenameRequest, RangeFormatting, References, Rename, Request as _,
+    SemanticTokensFullRequest, Shutdown, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionOptions, CompletionResponse, InitializeParams, InitializeResult, OneOf,
-    PositionEncodingKind, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
-    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
-    TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
+    CodeActionProviderCapability, CompletionOptions, CompletionResponse, Diagnostic,
+    DocumentSymbolParams, GotoDefinitionParams, HoverParams, HoverProviderCapability,
+    InitializeParams, InitializeResult, OneOf, PositionEncodingKind, PublishDiagnosticsParams,
+    ReferenceParams, RenameOptions, RenameParams, SemanticTokens, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    WorkspaceEdit, WorkspaceSymbolParams,
 };
 
-use crate::completion::{complete, CompletionError};
-use crate::config::{load_persisted_config, resolve_config_path, InitFormatOptions};
+use crate::completion::{
+    complete_with_workspace, CompletionError, CompletionFormat, WorkspaceCompletionContext,
+};
+use crate::config::{
+    load_persisted_config, resolve_config_path, DialectMode, InitFormatOptions, PersistedConfig,
+};
 use crate::dialect::Dialect;
-use crate::formatter::format_document;
-use crate::semantic_tokens::{legend, semantic_tokens_full};
+use crate::diagnostics::diagnostics_with_workspace;
+use crate::formatter::{format_document_extended, format_range_extended};
+use crate::navigation::{
+    definition, document_symbols, hover, references, workspace_symbols, NavWorkspace,
+};
+use crate::parser::instantiated_modules;
+use crate::position::LineIndex;
+use crate::semantic_tokens::{legend, semantic_tokens_full, semantic_tokens_full_enhanced};
+use crate::workspace::{
+    changed_modules, compute_module_table, key_to_uri, uri_to_key, ModuleTable, WorkspaceIndex,
+};
 
 #[derive(Debug, Clone)]
 struct DocumentState {
@@ -34,7 +54,11 @@ struct DocumentState {
 
 #[derive(Debug)]
 struct ServerState {
-    docs: HashMap<Uri, DocumentState>,
+    /// Open documents keyed by normalized path key.
+    docs: HashMap<String, DocumentState>,
+    workspace_roots: Vec<String>,
+    workspace_index: WorkspaceIndex,
+    workspace_table: ModuleTable,
     init_format: InitFormatOptions,
     config_path: PathBuf,
     shutdown_requested: bool,
@@ -44,6 +68,9 @@ impl ServerState {
     fn new(config_path: PathBuf) -> Self {
         Self {
             docs: HashMap::new(),
+            workspace_roots: Vec::new(),
+            workspace_index: WorkspaceIndex::default(),
+            workspace_table: ModuleTable::default(),
             init_format: InitFormatOptions::default(),
             config_path,
             shutdown_requested: false,
@@ -51,7 +78,7 @@ impl ServerState {
     }
 }
 
-/// Build the advertised LSP server capabilities for R1.
+/// Build the advertised LSP server capabilities.
 pub fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
@@ -65,10 +92,25 @@ pub fn server_capabilities() -> ServerCapabilities {
             }),
         ),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: None,
+            trigger_characters: Some(vec!["`".to_string(), ".".to_string()]),
             ..Default::default()
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
+        document_range_formatting_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+            resolve_provider: None,
+            work_done_progress_options: Default::default(),
+        })),
         ..Default::default()
     }
 }
@@ -84,8 +126,8 @@ pub fn run_server(connection: &Connection) -> Result<i32, Box<dyn std::error::Er
 /// Run the LSP server loop over `connection` with an explicit config file path.
 ///
 /// The persisted config file is re-read directly on every semantic tokens,
-/// completion, and formatting request so edits take effect on the next request
-/// with no caching (including same-length rewrites).
+/// completion, formatting, diagnostics, and navigation request so edits take
+/// effect on the next request with no caching (including same-length rewrites).
 pub fn run_server_with_config_path(
     connection: &Connection,
     config_path: PathBuf,
@@ -105,13 +147,13 @@ pub fn run_server_with_config_path(
                     connection.sender.send(Message::Response(resp))?;
                     continue;
                 }
-                handle_request(connection, &state, req)?;
+                handle_request(connection, &mut state, req)?;
             }
             Message::Notification(notif) => {
                 if notif.method == Exit::METHOD {
                     return Ok(if state.shutdown_requested { 0 } else { 1 });
                 }
-                handle_notification(&mut state, notif);
+                handle_notification(connection, &mut state, notif)?;
             }
             Message::Response(_) => {}
         }
@@ -140,6 +182,32 @@ fn handle_initialize(
 
     state.init_format = InitFormatOptions::from_init_options(params.initialization_options.as_ref());
 
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(folders) = params.workspace_folders.as_ref() {
+        for folder in folders {
+            if let Some(key) = uri_to_key(&folder.uri) {
+                roots.push(key);
+            }
+        }
+    }
+    let root_uri = {
+        #[allow(deprecated)]
+        params.root_uri.as_ref()
+    };
+    if roots.is_empty() {
+        if let Some(root_uri) = root_uri {
+            if let Some(key) = uri_to_key(root_uri) {
+                roots.push(key);
+            }
+        }
+    }
+    state.workspace_roots = roots;
+
+    let persisted = load_persisted_config(&state.config_path);
+    state.workspace_index =
+        WorkspaceIndex::build(state.workspace_roots.clone(), persisted.effective_workspace());
+    state.workspace_table = compute_current_table(state, &persisted);
+
     let result = InitializeResult {
         capabilities: server_capabilities(),
         server_info: Some(ServerInfo {
@@ -153,7 +221,11 @@ fn handle_initialize(
     Ok(())
 }
 
-fn handle_notification(state: &mut ServerState, notif: Notification) {
+fn handle_notification(
+    connection: &Connection,
+    state: &mut ServerState,
+    notif: Notification,
+) -> Result<(), Box<dyn std::error::Error>> {
     match notif.method.as_str() {
         DidOpenTextDocument::METHOD => {
             if let Ok(params) =
@@ -161,29 +233,76 @@ fn handle_notification(state: &mut ServerState, notif: Notification) {
             {
                 let td = params.text_document;
                 let auto_dialect = Dialect::detect(&td.language_id, td.uri.as_str());
+                let key = uri_to_key(&td.uri).unwrap_or_else(|| td.uri.as_str().to_string());
+                let version = td.version;
+                let text = td.text;
                 state.docs.insert(
-                    td.uri,
+                    key.clone(),
                     DocumentState {
-                        text: td.text,
-                        version: td.version,
+                        text,
+                        version,
                         auto_dialect,
                     },
                 );
+                let persisted = load_persisted_config(&state.config_path);
+                refresh_workspace_table(connection, state, &persisted, Some(&key))?;
+                let diag_text = state
+                    .docs
+                    .get(&key)
+                    .map(|doc| doc.text.clone())
+                    .unwrap_or_default();
+                let doc_auto = state
+                    .docs
+                    .get(&key)
+                    .map(|doc| doc.auto_dialect)
+                    .unwrap_or(auto_dialect);
+                let dialect = persisted.effective_dialect(doc_auto);
+                let diags = compute_diagnostics(
+                    &diag_text,
+                    dialect,
+                    persisted.diagnostics_enabled(),
+                    state.workspace_table.trusted_map(),
+                );
+                publish_diagnostics(connection, key_to_uri(&key), Some(version), diags)?;
             }
         }
         DidChangeTextDocument::METHOD => {
             if let Ok(params) =
                 serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(notif.params)
             {
-                if let Some(doc) = state.docs.get_mut(&params.text_document.uri) {
-                    // Ignore stale/out-of-order versions
-                    if params.text_document.version < doc.version {
-                        return;
+                let uri = params.text_document.uri;
+                let version = params.text_document.version;
+                let last_text = params
+                    .content_changes
+                    .into_iter()
+                    .last()
+                    .map(|change| change.text);
+                let key = uri_to_key(&uri).unwrap_or_else(|| uri.as_str().to_string());
+                let snapshot = if let Some(doc) = state.docs.get_mut(&key) {
+                    // Ignore stale/out-of-order versions silently (no diagnostics push).
+                    if version < doc.version {
+                        return Ok(());
                     }
-                    if let Some(last_change) = params.content_changes.into_iter().last() {
-                        doc.text = last_change.text;
-                        doc.version = params.text_document.version;
+                    // Equal or newer versions are valid updates.
+                    if let Some(text) = last_text {
+                        doc.text = text;
                     }
+                    doc.version = version;
+                    Some((doc.text.clone(), doc.auto_dialect))
+                } else {
+                    None
+                };
+                if let Some((text, auto_dialect)) = snapshot {
+                    let persisted = load_persisted_config(&state.config_path);
+                    refresh_workspace_table(connection, state, &persisted, Some(&key))?;
+                    let dialect = persisted.effective_dialect(auto_dialect);
+                    let diags = compute_diagnostics(
+                        &text,
+                        dialect,
+                        persisted.diagnostics_enabled(),
+                        state.workspace_table.trusted_map(),
+                    );
+                    publish_diagnostics(connection, key_to_uri(&key), Some(version), diags)?;
                 }
             }
         }
@@ -191,16 +310,153 @@ fn handle_notification(state: &mut ServerState, notif: Notification) {
             if let Ok(params) =
                 serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(notif.params)
             {
-                state.docs.remove(&params.text_document.uri);
+                let uri = params.text_document.uri;
+                let key = uri_to_key(&uri).unwrap_or_else(|| uri.as_str().to_string());
+                state.docs.remove(&key);
+                let persisted = load_persisted_config(&state.config_path);
+                refresh_workspace_table(connection, state, &persisted, Some(&key))?;
+                publish_diagnostics(connection, key_to_uri(&key), None, Vec::new())?;
             }
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn compute_diagnostics(
+    text: &str,
+    dialect: Dialect,
+    enabled: bool,
+    trusted: &HashMap<String, crate::parser::ModuleSignature>,
+) -> Vec<Diagnostic> {
+    if enabled {
+        diagnostics_with_workspace(text, dialect, trusted)
+    } else {
+        Vec::new()
+    }
+}
+
+fn publish_diagnostics(
+    connection: &Connection,
+    uri: Uri,
+    version: Option<i32>,
+    diagnostics: Vec<Diagnostic>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let params = PublishDiagnosticsParams {
+        uri,
+        diagnostics,
+        version,
+    };
+    let notification = Notification {
+        method: PublishDiagnostics::METHOD.to_string(),
+        params: serde_json::to_value(params)?,
+    };
+    connection
+        .sender
+        .send(Message::Notification(notification))?;
+    Ok(())
+}
+
+fn open_docs_map(
+    state: &ServerState,
+    persisted: &PersistedConfig,
+) -> BTreeMap<String, (String, Dialect)> {
+    state
+        .docs
+        .iter()
+        .map(|(key, doc)| {
+            (
+                key.clone(),
+                (
+                    doc.text.clone(),
+                    persisted.effective_dialect(doc.auto_dialect),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn compute_current_table(state: &ServerState, persisted: &PersistedConfig) -> ModuleTable {
+    let open_docs = open_docs_map(state, persisted);
+    let disk_mode = persisted.dialect_mode.unwrap_or(DialectMode::Auto);
+    let snapshot = state.workspace_index.snapshot(&open_docs, disk_mode);
+    compute_module_table(&snapshot)
+}
+
+/// Rebuild the disk index when `workspace` config changed, recompute the module
+/// table, and refresh diagnostics for other open files that instantiate a
+/// module whose semantic signature/availability changed.
+fn refresh_workspace_table(
+    connection: &Connection,
+    state: &mut ServerState,
+    persisted: &PersistedConfig,
+    skip_key: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let old_table = state.workspace_table.clone();
+    let new_ws = persisted.effective_workspace();
+    if state.workspace_index.config != new_ws {
+        state.workspace_index =
+            WorkspaceIndex::build(state.workspace_roots.clone(), new_ws);
+    }
+    let new_table = compute_current_table(state, persisted);
+    let changed = changed_modules(&old_table, &new_table);
+    state.workspace_table = new_table;
+    if changed.is_empty() {
+        return Ok(());
+    }
+
+    for (key, doc) in &state.docs {
+        if skip_key == Some(key.as_str()) {
+            continue;
+        }
+        let dialect = persisted.effective_dialect(doc.auto_dialect);
+        let instantiates = instantiated_modules(&doc.text, dialect)
+            .iter()
+            .any(|name| changed.contains(name));
+        if !instantiates {
+            continue;
+        }
+        let diags = compute_diagnostics(
+            &doc.text,
+            dialect,
+            persisted.diagnostics_enabled(),
+            state.workspace_table.trusted_map(),
+        );
+        publish_diagnostics(
+            connection,
+            key_to_uri(key),
+            Some(doc.version),
+            diags,
+        )?;
+    }
+    Ok(())
+}
+
+fn sync_workspace_for_request(
+    connection: &Connection,
+    state: &mut ServerState,
+    persisted: &PersistedConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if state.workspace_index.config != persisted.effective_workspace() {
+        refresh_workspace_table(connection, state, persisted, None)?;
+    }
+    Ok(())
+}
+
+fn send_result<T: serde::Serialize>(
+    connection: &Connection,
+    id: RequestId,
+    result: T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    connection
+        .sender
+        .send(Message::Response(Response::new_ok(id, result)))?;
+    Ok(())
 }
 
 fn handle_request(
     connection: &Connection,
-    state: &ServerState,
+    state: &mut ServerState,
     req: Request,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match req.method.as_str() {
@@ -219,16 +475,23 @@ fn handle_request(
             };
             // Re-read persisted config on every request so edits take effect immediately.
             let persisted = load_persisted_config(&state.config_path);
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
             let result = if !persisted.semantic_tokens_enabled() {
                 SemanticTokensResult::Tokens(SemanticTokens {
                     result_id: None,
                     data: Vec::new(),
                 })
             } else {
-                match state.docs.get(&params.text_document.uri) {
+                match state.docs.get(&key) {
                     Some(doc) => {
                         let dialect = persisted.effective_dialect(doc.auto_dialect);
-                        SemanticTokensResult::Tokens(semantic_tokens_full(&doc.text, dialect))
+                        let tokens = if persisted.semantic_tokens_enhanced_enabled() {
+                            semantic_tokens_full_enhanced(&doc.text, dialect)
+                        } else {
+                            semantic_tokens_full(&doc.text, dialect)
+                        };
+                        SemanticTokensResult::Tokens(tokens)
                     }
                     None => SemanticTokensResult::Tokens(SemanticTokens {
                         result_id: None,
@@ -236,9 +499,7 @@ fn handle_request(
                     }),
                 }
             };
-            connection
-                .sender
-                .send(Message::Response(Response::new_ok(req.id, result)))?;
+            send_result(connection, req.id, result)?;
         }
         Completion::METHOD => {
             let params: lsp_types::CompletionParams = match serde_json::from_value(req.params) {
@@ -254,29 +515,53 @@ fn handle_request(
                 }
             };
             let uri = &params.text_document_position.text_document.uri;
+            let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
             let pos = params.text_document_position.position;
             let persisted = load_persisted_config(&state.config_path);
             if !persisted.completion_enabled() {
-                let empty = CompletionResponse::Array(Vec::new());
-                connection
-                    .sender
-                    .send(Message::Response(Response::new_ok(req.id, empty)))?;
+                send_result(connection, req.id, CompletionResponse::Array(Vec::new()))?;
                 return Ok(());
             }
-            let Some(doc) = state.docs.get(uri) else {
-                let empty = CompletionResponse::Array(Vec::new());
-                connection
-                    .sender
-                    .send(Message::Response(Response::new_ok(req.id, empty)))?;
+            let Some((text, auto_dialect)) = state.docs.get(&key).map(|doc| {
+                (doc.text.clone(), doc.auto_dialect)
+            }) else {
+                send_result(connection, req.id, CompletionResponse::Array(Vec::new()))?;
                 return Ok(());
             };
-            let dialect = persisted.effective_dialect(doc.auto_dialect);
-            match complete(&doc.text, dialect, pos) {
+            if LineIndex::new(&text).position_to_byte(&text, pos).is_none() {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "Invalid cursor position: line {}, character {}",
+                        pos.line, pos.character
+                    ),
+                )?;
+                return Ok(());
+            }
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let dialect = persisted.effective_dialect(auto_dialect);
+            let format = persisted.apply_to_format(state.init_format.resolve_default());
+            let completion_format = CompletionFormat {
+                indent_width: format.indent_width,
+                use_tabs: format.use_tabs,
+            };
+            let open_docs = open_docs_map(state, &persisted);
+            let nav = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let ctx = WorkspaceCompletionContext {
+                nav: &nav,
+                trusted_modules: state.workspace_table.trusted_map(),
+                file_key: &key,
+                format: completion_format,
+            };
+            match complete_with_workspace(&text, dialect, pos, &ctx) {
                 Ok(items) => {
-                    let resp = CompletionResponse::Array(items);
-                    connection
-                        .sender
-                        .send(Message::Response(Response::new_ok(req.id, resp)))?;
+                    send_result(connection, req.id, CompletionResponse::Array(items))?;
                 }
                 Err(CompletionError::InvalidPosition) => {
                     send_error(
@@ -306,22 +591,476 @@ fn handle_request(
                     }
                 };
             let persisted = load_persisted_config(&state.config_path);
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
             let edits = if !persisted.formatting_enabled() {
                 Vec::new()
             } else {
-                match state.docs.get(&params.text_document.uri) {
+                match state.docs.get(&key) {
                     Some(doc) => {
-                        let baseline = state.init_format.resolve(&params.options);
-                        let cfg = persisted.apply_to_format(baseline);
+                        let baseline = state.init_format.resolve_extended(&params.options);
+                        let cfg = persisted.apply_to_extended_format(baseline);
                         let dialect = persisted.effective_dialect(doc.auto_dialect);
-                        format_document(&doc.text, dialect, cfg)
+                        format_document_extended(&doc.text, dialect, cfg)
                     }
                     None => Vec::new(),
                 }
             };
-            connection
-                .sender
-                .send(Message::Response(Response::new_ok(req.id, edits)))?;
+            send_result(connection, req.id, edits)?;
+        }
+        RangeFormatting::METHOD => {
+            let params: lsp_types::DocumentRangeFormattingParams =
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(
+                            connection,
+                            req.id,
+                            ErrorCode::InvalidParams,
+                            format!("Invalid rangeFormatting params: {e}"),
+                        )?;
+                        return Ok(());
+                    }
+                };
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Vec::<lsp_types::TextEdit>::new())?;
+                return Ok(());
+            };
+            // Validate the requested UTF-16 range before feature switches.
+            let index = LineIndex::new(&doc.text);
+            let valid_range = index
+                .position_to_byte(&doc.text, params.range.start)
+                .is_some()
+                && index
+                    .position_to_byte(&doc.text, params.range.end)
+                    .is_some()
+                && (params.range.start.line < params.range.end.line
+                    || (params.range.start.line == params.range.end.line
+                        && params.range.start.character <= params.range.end.character));
+            if !valid_range {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    "Invalid range formatting range".to_string(),
+                )?;
+                return Ok(());
+            }
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.formatting_enabled() {
+                send_result(connection, req.id, Vec::<lsp_types::TextEdit>::new())?;
+                return Ok(());
+            }
+            let baseline = state.init_format.resolve_extended(&params.options);
+            let cfg = persisted.apply_to_extended_format(baseline);
+            let dialect = persisted.effective_dialect(doc.auto_dialect);
+            let edits = format_range_extended(&doc.text, dialect, cfg, params.range);
+            send_result(connection, req.id, edits)?;
+        }
+        DocumentSymbolRequest::METHOD => {
+            let params: DocumentSymbolParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid documentSymbol params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.navigation_enabled() {
+                send_result(connection, req.id, Vec::<lsp_types::DocumentSymbol>::new())?;
+                return Ok(());
+            }
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            if !state.docs.contains_key(&key) {
+                send_result(connection, req.id, Vec::<lsp_types::DocumentSymbol>::new())?;
+                return Ok(());
+            }
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let ws = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let symbols = document_symbols(&ws, &key);
+            send_result(connection, req.id, symbols)?;
+        }
+        WorkspaceSymbolRequest::METHOD => {
+            let params: WorkspaceSymbolParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid workspace/symbol params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.navigation_enabled() {
+                send_result(connection, req.id, Vec::<lsp_types::WorkspaceSymbol>::new())?;
+                return Ok(());
+            }
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let ws = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let symbols = workspace_symbols(&ws, &params.query);
+            send_result(connection, req.id, symbols)?;
+        }
+        HoverRequest::METHOD => {
+            let params: HoverParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid hover params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.navigation_enabled() {
+                send_result(connection, req.id, Option::<lsp_types::Hover>::None)?;
+                return Ok(());
+            }
+            let pos_params = params.text_document_position_params;
+            let uri = &pos_params.text_document.uri;
+            let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Option::<lsp_types::Hover>::None)?;
+                return Ok(());
+            };
+            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            {
+                Some(o) => o,
+                None => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "Invalid cursor position: line {}, character {}",
+                            pos_params.position.line, pos_params.position.character
+                        ),
+                    )?;
+                    return Ok(());
+                }
+            };
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let ws = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let result = hover(&ws, &key, offset);
+            send_result(connection, req.id, result)?;
+        }
+        GotoDefinition::METHOD => {
+            let params: GotoDefinitionParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid definition params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.navigation_enabled() {
+                send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
+                return Ok(());
+            }
+            let pos_params = params.text_document_position_params;
+            let uri = &pos_params.text_document.uri;
+            let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
+                return Ok(());
+            };
+            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            {
+                Some(o) => o,
+                None => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "Invalid cursor position: line {}, character {}",
+                            pos_params.position.line, pos_params.position.character
+                        ),
+                    )?;
+                    return Ok(());
+                }
+            };
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let ws = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let result = definition(&ws, &key, offset);
+            send_result(connection, req.id, result)?;
+        }
+        References::METHOD => {
+            let params: ReferenceParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid references params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.navigation_enabled() {
+                send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
+                return Ok(());
+            }
+            let pos_params = params.text_document_position;
+            let uri = &pos_params.text_document.uri;
+            let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Vec::<lsp_types::Location>::new())?;
+                return Ok(());
+            };
+            let offset = match LineIndex::new(&doc.text).position_to_byte(&doc.text, pos_params.position)
+            {
+                Some(o) => o,
+                None => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "Invalid cursor position: line {}, character {}",
+                            pos_params.position.line, pos_params.position.character
+                        ),
+                    )?;
+                    return Ok(());
+                }
+            };
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let ws = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let result = references(&ws, &key, offset, params.context.include_declaration);
+            send_result(connection, req.id, result)?;
+        }
+        PrepareRenameRequest::METHOD => {
+            let params: lsp_types::TextDocumentPositionParams =
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(
+                            connection,
+                            req.id,
+                            ErrorCode::InvalidParams,
+                            format!("Invalid prepareRename params: {e}"),
+                        )?;
+                        return Ok(());
+                    }
+                };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.refactor_enabled() {
+                send_result(
+                    connection,
+                    req.id,
+                    Option::<lsp_types::PrepareRenameResponse>::None,
+                )?;
+                return Ok(());
+            }
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            let Some((text, _auto)) = state
+                .docs
+                .get(&key)
+                .map(|d| (d.text.clone(), d.auto_dialect))
+            else {
+                send_result(
+                    connection,
+                    req.id,
+                    Option::<lsp_types::PrepareRenameResponse>::None,
+                )?;
+                return Ok(());
+            };
+            let Some(offset) = LineIndex::new(&text).position_to_byte(&text, params.position) else {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "Invalid cursor position: line {}, character {}",
+                        params.position.line, params.position.character
+                    ),
+                )?;
+                return Ok(());
+            };
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let nav = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let result = crate::refactor::prepare_rename(&nav, &key, offset);
+            send_result(connection, req.id, result)?;
+        }
+        Rename::METHOD => {
+            let params: RenameParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid rename params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.refactor_enabled() {
+                send_result(connection, req.id, Option::<WorkspaceEdit>::None)?;
+                return Ok(());
+            }
+            let uri = &params.text_document_position.text_document.uri;
+            let key = uri_to_key(uri).unwrap_or_else(|| uri.as_str().to_string());
+            let Some((text, _auto)) = state
+                .docs
+                .get(&key)
+                .map(|d| (d.text.clone(), d.auto_dialect))
+            else {
+                send_result(connection, req.id, Option::<WorkspaceEdit>::None)?;
+                return Ok(());
+            };
+            let Some(offset) = LineIndex::new(&text)
+                .position_to_byte(&text, params.text_document_position.position)
+            else {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "Invalid cursor position: line {}, character {}",
+                        params.text_document_position.position.line,
+                        params.text_document_position.position.character
+                    ),
+                )?;
+                return Ok(());
+            };
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let nav = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            match crate::refactor::rename(&nav, &key, offset, &params.new_name) {
+                Ok(edit) => send_result(connection, req.id, Some(edit))?,
+                Err(crate::refactor::RenameError::InvalidName(msg)) => {
+                    send_error(connection, req.id, ErrorCode::InvalidParams, msg)?;
+                }
+            }
+        }
+        CodeActionRequest::METHOD => {
+            let params: CodeActionParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid codeAction params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            if !persisted.refactor_enabled() {
+                send_result(connection, req.id, Vec::<CodeActionOrCommand>::new())?;
+                return Ok(());
+            }
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            let Some(text) = state.docs.get(&key).map(|d| d.text.clone()) else {
+                send_result(connection, req.id, Vec::<CodeActionOrCommand>::new())?;
+                return Ok(());
+            };
+            let li = LineIndex::new(&text);
+            let start_byte = li.position_to_byte(&text, params.range.start);
+            let end_byte = li.position_to_byte(&text, params.range.end);
+            let (Some(start_byte), Some(end_byte)) = (start_byte, end_byte) else {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "Invalid range: ({},{})..({},{})",
+                        params.range.start.line,
+                        params.range.start.character,
+                        params.range.end.line,
+                        params.range.end.character
+                    ),
+                )?;
+                return Ok(());
+            };
+            if start_byte > end_byte {
+                send_error(
+                    connection,
+                    req.id,
+                    ErrorCode::InvalidParams,
+                    "Invalid range: start is after end".to_string(),
+                )?;
+                return Ok(());
+            }
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let open_docs = open_docs_map(state, &persisted);
+            let nav = NavWorkspace::build(
+                &state.workspace_index,
+                &open_docs,
+                persisted.dialect_mode.unwrap_or(DialectMode::Auto),
+            );
+            let actions = crate::refactor::code_actions(
+                &nav,
+                &key,
+                state.workspace_table.trusted_map(),
+                start_byte,
+                end_byte,
+                params.context.only.as_deref(),
+            );
+            let result: Vec<CodeActionOrCommand> = actions
+                .into_iter()
+                .map(CodeActionOrCommand::CodeAction)
+                .collect();
+            send_result(connection, req.id, result)?;
         }
         _ => {
             send_error(

@@ -10,10 +10,13 @@ use lsp_types::FormattingOptions;
 use serde_json::{json, Map, Value};
 
 use crate::dialect::Dialect;
+use crate::formatter::ExtendedFormatConfig;
 
 pub const DEFAULT_INDENT_WIDTH: u32 = 4;
 pub const MIN_INDENT_WIDTH: u32 = 1;
 pub const MAX_INDENT_WIDTH: u32 = 8;
+/// Maximum number of `workspace.includePaths` entries.
+pub const MAX_WORKSPACE_INCLUDE_PATHS: usize = 64;
 
 /// Name of the config directory under the OS config root.
 pub const CONFIG_DIR_NAME: &str = "verilog-lang-server";
@@ -54,6 +57,9 @@ pub enum InitSetting<T> {
 pub struct InitFormatOptions {
     pub indent_width: InitSetting<u32>,
     pub use_tabs: InitSetting<bool>,
+    pub align_ports: InitSetting<bool>,
+    pub align_assignments: InitSetting<bool>,
+    pub space_around_operators: InitSetting<bool>,
 }
 
 impl Default for InitFormatOptions {
@@ -61,6 +67,9 @@ impl Default for InitFormatOptions {
         Self {
             indent_width: InitSetting::Unset,
             use_tabs: InitSetting::Unset,
+            align_ports: InitSetting::Unset,
+            align_assignments: InitSetting::Unset,
+            space_around_operators: InitSetting::Unset,
         }
     }
 }
@@ -90,9 +99,21 @@ impl InitFormatOptions {
             Some(_) => InitSetting::Invalid,
         };
 
+        let parse_bool = |key: &str| match format_obj.get(key) {
+            None | Some(Value::Null) => InitSetting::Unset,
+            Some(Value::Bool(b)) => InitSetting::Valid(*b),
+            Some(_) => InitSetting::Invalid,
+        };
+        let align_ports = parse_bool("alignPorts");
+        let align_assignments = parse_bool("alignAssignments");
+        let space_around_operators = parse_bool("spaceAroundOperators");
+
         Self {
             indent_width,
             use_tabs,
+            align_ports,
+            align_assignments,
+            space_around_operators,
         }
     }
 
@@ -124,6 +145,60 @@ impl InitFormatOptions {
         FormatConfig {
             indent_width,
             use_tabs,
+        }
+    }
+
+    /// Resolve the initialization options without an LSP request layer
+    /// (valid init values override built-in defaults 4 spaces / no tabs).
+    pub fn resolve_default(&self) -> FormatConfig {
+        let indent_width = match self.indent_width {
+            InitSetting::Valid(w) => w,
+            InitSetting::Invalid => DEFAULT_INDENT_WIDTH,
+            InitSetting::Unset => DEFAULT_INDENT_WIDTH,
+        };
+        let use_tabs = match self.use_tabs {
+            InitSetting::Valid(b) => b,
+            InitSetting::Invalid => false,
+            InitSetting::Unset => false,
+        };
+        FormatConfig {
+            indent_width,
+            use_tabs,
+        }
+    }
+
+    fn resolve_ext_bool(setting: InitSetting<bool>) -> bool {
+        match setting {
+            InitSetting::Valid(b) => b,
+            InitSetting::Invalid | InitSetting::Unset => false,
+        }
+    }
+
+    /// Resolve extended formatting options with the Phase 4 priority chain:
+    /// initializationOptions.format (valid wins, invalid falls back to the
+    /// built-in default) > LSP request FormattingOptions (indent/tabs only)
+    /// > built-in defaults. Persisted config is layered by
+    /// `PersistedConfig::apply_to_extended_format`.
+    pub fn resolve_extended(&self, req: &FormattingOptions) -> ExtendedFormatConfig {
+        let legacy = self.resolve(req);
+        ExtendedFormatConfig {
+            indent_width: legacy.indent_width,
+            use_tabs: legacy.use_tabs,
+            align_ports: Self::resolve_ext_bool(self.align_ports),
+            align_assignments: Self::resolve_ext_bool(self.align_assignments),
+            space_around_operators: Self::resolve_ext_bool(self.space_around_operators),
+        }
+    }
+
+    /// Resolve extended formatting options without an LSP request layer.
+    pub fn resolve_default_extended(&self) -> ExtendedFormatConfig {
+        let legacy = self.resolve_default();
+        ExtendedFormatConfig {
+            indent_width: legacy.indent_width,
+            use_tabs: legacy.use_tabs,
+            align_ports: Self::resolve_ext_bool(self.align_ports),
+            align_assignments: Self::resolve_ext_bool(self.align_assignments),
+            space_around_operators: Self::resolve_ext_bool(self.space_around_operators),
         }
     }
 }
@@ -185,6 +260,9 @@ impl DialectMode {
 pub struct FormatSettings {
     pub indent_width: u32,
     pub use_tabs: bool,
+    pub align_ports: bool,
+    pub align_assignments: bool,
+    pub space_around_operators: bool,
 }
 
 impl Default for FormatSettings {
@@ -192,6 +270,9 @@ impl Default for FormatSettings {
         Self {
             indent_width: DEFAULT_INDENT_WIDTH,
             use_tabs: false,
+            align_ports: false,
+            align_assignments: false,
+            space_around_operators: false,
         }
     }
 }
@@ -203,32 +284,58 @@ impl FormatSettings {
             use_tabs: self.use_tabs,
         }
     }
+
+    pub fn to_extended_format_config(self) -> ExtendedFormatConfig {
+        ExtendedFormatConfig {
+            indent_width: self.indent_width,
+            use_tabs: self.use_tabs,
+            align_ports: self.align_ports,
+            align_assignments: self.align_assignments,
+            space_around_operators: self.space_around_operators,
+        }
+    }
 }
 
 /// Language feature switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureSettings {
     pub semantic_tokens: bool,
+    pub semantic_tokens_enhanced: bool,
     pub completion: bool,
     pub formatting: bool,
+    pub diagnostics: bool,
+    pub navigation: bool,
+    pub refactor: bool,
 }
 
 impl Default for FeatureSettings {
     fn default() -> Self {
         Self {
             semantic_tokens: true,
+            semantic_tokens_enhanced: false,
             completion: true,
             formatting: true,
+            diagnostics: true,
+            navigation: true,
+            refactor: true,
         }
     }
 }
 
+/// Workspace index configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceSettings {
+    pub include_paths: Vec<String>,
+    pub filelist: String,
+}
+
 /// Complete effective configuration (defaults plus persisted overrides).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfig {
     pub format: FormatSettings,
     pub features: FeatureSettings,
     pub dialect_mode: DialectMode,
+    pub workspace: WorkspaceSettings,
 }
 
 /// Validation failure returned when strict config parsing rejects a payload.
@@ -244,15 +351,26 @@ impl AppConfig {
         json!({
             "format": {
                 "indentWidth": self.format.indent_width,
-                "useTabs": self.format.use_tabs
+                "useTabs": self.format.use_tabs,
+                "alignPorts": self.format.align_ports,
+                "alignAssignments": self.format.align_assignments,
+                "spaceAroundOperators": self.format.space_around_operators
             },
             "features": {
                 "semanticTokens": self.features.semantic_tokens,
+                "semanticTokensEnhanced": self.features.semantic_tokens_enhanced,
                 "completion": self.features.completion,
-                "formatting": self.features.formatting
+                "formatting": self.features.formatting,
+                "diagnostics": self.features.diagnostics,
+                "navigation": self.features.navigation,
+                "refactor": self.features.refactor
             },
             "dialect": {
                 "mode": self.dialect_mode.as_str()
+            },
+            "workspace": {
+                "includePaths": self.workspace.include_paths,
+                "filelist": self.workspace.filelist
             }
         })
     }
@@ -289,7 +407,10 @@ impl AppConfig {
 
         let mut fields: Vec<String> = Vec::new();
         for key in root.keys() {
-            if !matches!(key.as_str(), "format" | "features" | "dialect") {
+            if !matches!(
+                key.as_str(),
+                "format" | "features" | "dialect" | "workspace"
+            ) {
                 fields.push(key.clone());
             }
         }
@@ -300,7 +421,14 @@ impl AppConfig {
             fields.push("format".to_string());
         } else if let Some(obj) = format_section.and_then(|v| v.as_object()) {
             for key in obj.keys() {
-                if !matches!(key.as_str(), "indentWidth" | "useTabs") {
+                if !matches!(
+                    key.as_str(),
+                    "indentWidth"
+                        | "useTabs"
+                        | "alignPorts"
+                        | "alignAssignments"
+                        | "spaceAroundOperators"
+                ) {
                     fields.push(format!("format.{key}"));
                 }
             }
@@ -316,6 +444,19 @@ impl AppConfig {
                 Some(_) => fields.push("format.useTabs".to_string()),
                 None => fields.push("format.useTabs".to_string()),
             }
+            // Optional Phase 4 booleans: older payloads may omit them (false),
+            // but present non-boolean values are strictly rejected.
+            for (key, slot) in [
+                ("alignPorts", &mut format.align_ports),
+                ("alignAssignments", &mut format.align_assignments),
+                ("spaceAroundOperators", &mut format.space_around_operators),
+            ] {
+                match obj.get(key) {
+                    Some(Value::Bool(b)) => *slot = *b,
+                    Some(_) => fields.push(format!("format.{key}")),
+                    None => {}
+                }
+            }
         } else {
             fields.push("format".to_string());
         }
@@ -328,7 +469,13 @@ impl AppConfig {
             for key in obj.keys() {
                 if !matches!(
                     key.as_str(),
-                    "semanticTokens" | "completion" | "formatting"
+                    "semanticTokens"
+                        | "semanticTokensEnhanced"
+                        | "completion"
+                        | "formatting"
+                        | "diagnostics"
+                        | "navigation"
+                        | "refactor"
                 ) {
                     fields.push(format!("features.{key}"));
                 }
@@ -337,6 +484,13 @@ impl AppConfig {
                 Some(Value::Bool(b)) => features.semantic_tokens = *b,
                 Some(_) => fields.push("features.semanticTokens".to_string()),
                 None => fields.push("features.semanticTokens".to_string()),
+            }
+            // Optional enhanced semantic tokens switch: omitted defaults to
+            // false for legacy clients; present non-boolean values reject.
+            match obj.get("semanticTokensEnhanced") {
+                Some(Value::Bool(b)) => features.semantic_tokens_enhanced = *b,
+                Some(_) => fields.push("features.semanticTokensEnhanced".to_string()),
+                None => {}
             }
             match obj.get("completion") {
                 Some(Value::Bool(b)) => features.completion = *b,
@@ -347,6 +501,25 @@ impl AppConfig {
                 Some(Value::Bool(b)) => features.formatting = *b,
                 Some(_) => fields.push("features.formatting".to_string()),
                 None => fields.push("features.formatting".to_string()),
+            }
+            // Backward compatibility: older payloads with only the original
+            // three switches omit `diagnostics`; default it to true. If the
+            // key is present it must still be a boolean.
+            match obj.get("diagnostics") {
+                Some(Value::Bool(b)) => features.diagnostics = *b,
+                Some(_) => fields.push("features.diagnostics".to_string()),
+                None => {}
+            }
+            // Optional in legacy payloads; defaults to true when omitted.
+            match obj.get("navigation") {
+                Some(Value::Bool(b)) => features.navigation = *b,
+                Some(_) => fields.push("features.navigation".to_string()),
+                None => {}
+            }
+            match obj.get("refactor") {
+                Some(Value::Bool(b)) => features.refactor = *b,
+                Some(_) => fields.push("features.refactor".to_string()),
+                None => {}
             }
         } else {
             fields.push("features".to_string());
@@ -374,6 +547,65 @@ impl AppConfig {
             fields.push("dialect".to_string());
         }
 
+        let mut workspace = WorkspaceSettings::default();
+        if let Some(section) = root.get("workspace") {
+            if let Some(obj) = section.as_object() {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "includePaths" | "filelist") {
+                        fields.push(format!("workspace.{key}"));
+                    }
+                }
+                if let Some(v) = obj.get("includePaths") {
+                    match v {
+                        Value::Array(items) => {
+                            if items.len() > MAX_WORKSPACE_INCLUDE_PATHS {
+                                fields.push("workspace.includePaths".to_string());
+                            } else {
+                                let mut parsed = Vec::new();
+                                let mut ok = true;
+                                for item in items {
+                                    match item {
+                                        Value::String(s) => {
+                                            let trimmed = s.trim();
+                                            if trimmed.is_empty() {
+                                                ok = false;
+                                                break;
+                                            }
+                                            parsed.push(trimmed.to_string());
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    workspace.include_paths = parsed;
+                                } else {
+                                    fields.push("workspace.includePaths".to_string());
+                                }
+                            }
+                        }
+                        _ => fields.push("workspace.includePaths".to_string()),
+                    }
+                }
+                if let Some(v) = obj.get("filelist") {
+                    match v {
+                        Value::String(s) => {
+                            if !s.is_empty() && s.trim().is_empty() {
+                                fields.push("workspace.filelist".to_string());
+                            } else {
+                                workspace.filelist = s.trim().to_string();
+                            }
+                        }
+                        _ => fields.push("workspace.filelist".to_string()),
+                    }
+                }
+            } else {
+                fields.push("workspace".to_string());
+            }
+        }
+
         if !fields.is_empty() {
             fields.sort();
             fields.dedup();
@@ -387,6 +619,7 @@ impl AppConfig {
             format,
             features,
             dialect_mode,
+            workspace,
         })
     }
 }
@@ -396,25 +629,40 @@ impl AppConfig {
 pub struct PersistedFormat {
     pub indent_width: Option<u32>,
     pub use_tabs: Option<bool>,
+    pub align_ports: Option<bool>,
+    pub align_assignments: Option<bool>,
+    pub space_around_operators: Option<bool>,
 }
 
 /// Partial persisted overrides for `features`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PersistedFeatures {
     pub semantic_tokens: Option<bool>,
+    pub semantic_tokens_enhanced: Option<bool>,
     pub completion: Option<bool>,
     pub formatting: Option<bool>,
+    pub diagnostics: Option<bool>,
+    pub navigation: Option<bool>,
+    pub refactor: Option<bool>,
+}
+
+/// Partial persisted overrides for `workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PersistedWorkspace {
+    pub include_paths: Option<Vec<String>>,
+    pub filelist: Option<String>,
 }
 
 /// Tolerantly loaded persisted configuration layer.
 ///
 /// Missing, malformed, or invalid fields are simply `None` so callers keep the
 /// baseline value. Unknown fields are ignored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedConfig {
     pub format: PersistedFormat,
     pub features: PersistedFeatures,
     pub dialect_mode: Option<DialectMode>,
+    pub workspace: PersistedWorkspace,
 }
 
 impl PersistedConfig {
@@ -429,8 +677,36 @@ impl PersistedConfig {
         }
     }
 
+    /// Apply valid persisted extended format fields on top of a baseline.
+    pub fn apply_to_extended_format(
+        &self,
+        baseline: ExtendedFormatConfig,
+    ) -> ExtendedFormatConfig {
+        ExtendedFormatConfig {
+            indent_width: self
+                .format
+                .indent_width
+                .unwrap_or(baseline.indent_width),
+            use_tabs: self.format.use_tabs.unwrap_or(baseline.use_tabs),
+            align_ports: self.format.align_ports.unwrap_or(baseline.align_ports),
+            align_assignments: self
+                .format
+                .align_assignments
+                .unwrap_or(baseline.align_assignments),
+            space_around_operators: self
+                .format
+                .space_around_operators
+                .unwrap_or(baseline.space_around_operators),
+        }
+    }
+
     pub fn semantic_tokens_enabled(&self) -> bool {
         self.features.semantic_tokens.unwrap_or(true)
+    }
+
+    /// Enhanced semantic tokens default to disabled (R1 keyword-only output).
+    pub fn semantic_tokens_enhanced_enabled(&self) -> bool {
+        self.features.semantic_tokens_enhanced.unwrap_or(false)
     }
 
     pub fn completion_enabled(&self) -> bool {
@@ -439,6 +715,26 @@ impl PersistedConfig {
 
     pub fn formatting_enabled(&self) -> bool {
         self.features.formatting.unwrap_or(true)
+    }
+
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.features.diagnostics.unwrap_or(true)
+    }
+
+    pub fn navigation_enabled(&self) -> bool {
+        self.features.navigation.unwrap_or(true)
+    }
+
+    pub fn refactor_enabled(&self) -> bool {
+        self.features.refactor.unwrap_or(true)
+    }
+
+    /// Effective workspace settings from persisted overrides/defaults.
+    pub fn effective_workspace(&self) -> WorkspaceSettings {
+        WorkspaceSettings {
+            include_paths: self.workspace.include_paths.clone().unwrap_or_default(),
+            filelist: self.workspace.filelist.clone().unwrap_or_default(),
+        }
     }
 
     /// Effective dialect for a document: forced mode or document auto dialect.
@@ -456,12 +752,28 @@ impl PersistedConfig {
                     .indent_width
                     .unwrap_or(defaults.format.indent_width),
                 use_tabs: self.format.use_tabs.unwrap_or(defaults.format.use_tabs),
+                align_ports: self
+                    .format
+                    .align_ports
+                    .unwrap_or(defaults.format.align_ports),
+                align_assignments: self
+                    .format
+                    .align_assignments
+                    .unwrap_or(defaults.format.align_assignments),
+                space_around_operators: self
+                    .format
+                    .space_around_operators
+                    .unwrap_or(defaults.format.space_around_operators),
             },
             features: FeatureSettings {
                 semantic_tokens: self
                     .features
                     .semantic_tokens
                     .unwrap_or(defaults.features.semantic_tokens),
+                semantic_tokens_enhanced: self
+                    .features
+                    .semantic_tokens_enhanced
+                    .unwrap_or(defaults.features.semantic_tokens_enhanced),
                 completion: self
                     .features
                     .completion
@@ -470,8 +782,24 @@ impl PersistedConfig {
                     .features
                     .formatting
                     .unwrap_or(defaults.features.formatting),
+                diagnostics: self
+                    .features
+                    .diagnostics
+                    .unwrap_or(defaults.features.diagnostics),
+                navigation: self
+                    .features
+                    .navigation
+                    .unwrap_or(defaults.features.navigation),
+                refactor: self
+                    .features
+                    .refactor
+                    .unwrap_or(defaults.features.refactor),
             },
             dialect_mode: self.dialect_mode.unwrap_or(defaults.dialect_mode),
+            workspace: WorkspaceSettings {
+                include_paths: self.workspace.include_paths.clone().unwrap_or_default(),
+                filelist: self.workspace.filelist.clone().unwrap_or_default(),
+            },
         }
     }
 }
@@ -564,11 +892,12 @@ pub fn load_config_report(path: &Path) -> ConfigLoadReport {
         ))
     };
 
+    let effective = persisted_config.to_app_config();
     ConfigLoadReport {
         path: path.to_path_buf(),
         persisted: true,
         persisted_config,
-        effective: persisted_config.to_app_config(),
+        effective,
         warning,
     }
 }
@@ -597,6 +926,20 @@ fn parse_persisted_object(root: &Map<String, Value>) -> (PersistedConfig, Vec<St
                 Some(Value::Bool(b)) => persisted.format.use_tabs = Some(*b),
                 Some(_) => invalid.push("format.useTabs".to_string()),
             }
+            for (key, slot) in [
+                ("alignPorts", &mut persisted.format.align_ports),
+                ("alignAssignments", &mut persisted.format.align_assignments),
+                (
+                    "spaceAroundOperators",
+                    &mut persisted.format.space_around_operators,
+                ),
+            ] {
+                match obj.get(key) {
+                    None => {}
+                    Some(Value::Bool(b)) => *slot = Some(*b),
+                    Some(_) => invalid.push(format!("format.{key}")),
+                }
+            }
         }
         Some(_) => invalid.push("format".to_string()),
     }
@@ -609,6 +952,13 @@ fn parse_persisted_object(root: &Map<String, Value>) -> (PersistedConfig, Vec<St
                 Some(Value::Bool(b)) => persisted.features.semantic_tokens = Some(*b),
                 Some(_) => invalid.push("features.semanticTokens".to_string()),
             }
+            match obj.get("semanticTokensEnhanced") {
+                None => {}
+                Some(Value::Bool(b)) => {
+                    persisted.features.semantic_tokens_enhanced = Some(*b)
+                }
+                Some(_) => invalid.push("features.semanticTokensEnhanced".to_string()),
+            }
             match obj.get("completion") {
                 None => {}
                 Some(Value::Bool(b)) => persisted.features.completion = Some(*b),
@@ -619,8 +969,74 @@ fn parse_persisted_object(root: &Map<String, Value>) -> (PersistedConfig, Vec<St
                 Some(Value::Bool(b)) => persisted.features.formatting = Some(*b),
                 Some(_) => invalid.push("features.formatting".to_string()),
             }
+            // Missing `diagnostics`/`navigation` in legacy files defaults to
+            // true silently; only present non-boolean values are invalid.
+            match obj.get("diagnostics") {
+                None => {}
+                Some(Value::Bool(b)) => persisted.features.diagnostics = Some(*b),
+                Some(_) => invalid.push("features.diagnostics".to_string()),
+            }
+            match obj.get("navigation") {
+                None => {}
+                Some(Value::Bool(b)) => persisted.features.navigation = Some(*b),
+                Some(_) => invalid.push("features.navigation".to_string()),
+            }
+            match obj.get("refactor") {
+                None => {}
+                Some(Value::Bool(b)) => persisted.features.refactor = Some(*b),
+                Some(_) => invalid.push("features.refactor".to_string()),
+            }
         }
         Some(_) => invalid.push("features".to_string()),
+    }
+
+    match root.get("workspace") {
+        None => {}
+        Some(Value::Object(obj)) => {
+            match obj.get("includePaths") {
+                None => {}
+                Some(Value::Array(items)) => {
+                    let mut parsed = Vec::new();
+                    let mut ok = items.len() <= MAX_WORKSPACE_INCLUDE_PATHS;
+                    if ok {
+                        for item in items {
+                            match item {
+                                Value::String(s) => {
+                                    let trimmed = s.trim();
+                                    if trimmed.is_empty() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    parsed.push(trimmed.to_string());
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        persisted.workspace.include_paths = Some(parsed);
+                    } else {
+                        invalid.push("workspace.includePaths".to_string());
+                    }
+                }
+                Some(_) => invalid.push("workspace.includePaths".to_string()),
+            }
+            match obj.get("filelist") {
+                None => {}
+                Some(Value::String(s)) => {
+                    if !s.is_empty() && s.trim().is_empty() {
+                        invalid.push("workspace.filelist".to_string());
+                    } else {
+                        persisted.workspace.filelist = Some(s.trim().to_string());
+                    }
+                }
+                Some(_) => invalid.push("workspace.filelist".to_string()),
+            }
+        }
+        Some(_) => invalid.push("workspace".to_string()),
     }
 
     match root.get("dialect") {

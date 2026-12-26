@@ -194,6 +194,18 @@
       <input id="use-tabs" name="useTabs" type="checkbox">
       使用 Tab 缩进（useTabs）
     </label>
+    <label class="checkbox-label" for="align-ports">
+      <input id="align-ports" name="alignPorts" type="checkbox">
+      对齐端口声明与具名连接（alignPorts）
+    </label>
+    <label class="checkbox-label" for="align-assignments">
+      <input id="align-assignments" name="alignAssignments" type="checkbox">
+      对齐连续赋值运算符（alignAssignments）
+    </label>
+    <label class="checkbox-label" for="space-around-operators">
+      <input id="space-around-operators" name="spaceAroundOperators" type="checkbox">
+      二元运算符两侧加空格（spaceAroundOperators）
+    </label>
   </section>
 
   <section class="card" aria-labelledby="features-title">
@@ -202,6 +214,10 @@
       <input id="feature-semantic-tokens" name="semanticTokens" type="checkbox" checked>
       语义高亮（semanticTokens）
     </label>
+    <label class="checkbox-label" for="feature-semantic-tokens-enhanced">
+      <input id="feature-semantic-tokens-enhanced" name="semanticTokensEnhanced" type="checkbox">
+      细粒度语义高亮（semanticTokensEnhanced：类型/参数/端口/宏/函数/类）
+    </label>
     <label class="checkbox-label" for="feature-completion">
       <input id="feature-completion" name="completion" type="checkbox" checked>
       关键字补全（completion）
@@ -209,6 +225,18 @@
     <label class="checkbox-label" for="feature-formatting">
       <input id="feature-formatting" name="formatting" type="checkbox" checked>
       代码格式化（formatting）
+    </label>
+    <label class="checkbox-label" for="feature-diagnostics">
+      <input id="feature-diagnostics" name="diagnostics" type="checkbox" checked>
+      静态诊断（diagnostics：未连接信号与块/词法错误）
+    </label>
+    <label class="checkbox-label" for="feature-navigation">
+      <input id="feature-navigation" name="navigation" type="checkbox" checked>
+      代码导航（navigation：文档符号、工作区符号、悬停、跳转定义与引用）
+    </label>
+    <label class="checkbox-label" for="feature-refactor">
+      <input id="feature-refactor" name="refactor" type="checkbox" checked>
+      安全重构（refactor：重命名与快速修复）
     </label>
   </section>
 
@@ -223,6 +251,18 @@
     <p class="note">
       强制方言对已打开的文档立即生效（无需重新打开文档或重启 LSP），切回 <code>auto</code> 后恢复自动识别。
       可用于编辑器将 <code>.v</code> 统一标为 <code>systemverilog</code> 等场景（此时选择 <code>verilog</code>）。
+    </p>
+  </section>
+
+  <section class="card" aria-labelledby="workspace-title">
+    <h2 id="workspace-title">工程索引（Workspace）</h2>
+    <label for="workspace-include-paths">包含路径（includePaths，每行一项，最多 64 项）</label>
+    <textarea id="workspace-include-paths" name="includePaths" rows="4" spellcheck="false" placeholder="rtl/include&#10;common"></textarea>
+    <label for="workspace-filelist">文件列表（filelist，可选）</label>
+    <input id="workspace-filelist" name="filelist" type="text" spellcheck="false" placeholder="filelist.f">
+    <p class="note">
+      相对 <code>includePaths</code> 按工作区根目录展开；相对 <code>filelist</code> 在首个包含该文件的工作区根目录解析。
+      支持 <code>filelist.f</code> 中的 <code>+incdir+</code>、<code>-I</code> 与源文件路径，保存后下一次导航/诊断请求生效。
     </p>
   </section>
 
@@ -248,14 +288,18 @@
       </select>
     </div>
     <label for="preview-code">Verilog / SystemVerilog 代码</label>
-    <textarea id="preview-code" name="code" rows="12" spellcheck="false">module counter;
-always @(posedge clk) begin
-if (rst) begin
-q <= 0;
-end else begin
-q <= q + 1;
-end
-end
+    <textarea id="preview-code" name="code" rows="12" spellcheck="false">module top(
+input logic clk,
+input logic rst_n,
+output logic [7:0] wide_out
+);
+wire [7:0] wide_mid;
+assign wide_mid=wide_out+1;
+assign wide_out=wide_mid;
+top u_child(
+.clk(clk),
+.long_port_name(rst_n)
+);
 endmodule
 </textarea>
     <div class="preview-result">
@@ -337,14 +381,29 @@ endmodule
           el('indent-width').value = String(config.format.indentWidth);
         }
         el('use-tabs').checked = !!config.format.useTabs;
+        el('align-ports').checked = !!config.format.alignPorts;
+        el('align-assignments').checked = !!config.format.alignAssignments;
+        el('space-around-operators').checked = !!config.format.spaceAroundOperators;
       }
       if (config.features && typeof config.features === 'object') {
         el('feature-semantic-tokens').checked = !!config.features.semanticTokens;
+        el('feature-semantic-tokens-enhanced').checked = !!config.features.semanticTokensEnhanced;
         el('feature-completion').checked = !!config.features.completion;
         el('feature-formatting').checked = !!config.features.formatting;
+        el('feature-diagnostics').checked = !!config.features.diagnostics;
+        el('feature-navigation').checked = !!config.features.navigation;
+        el('feature-refactor').checked = !!config.features.refactor;
       }
       if (config.dialect && typeof config.dialect === 'object' && typeof config.dialect.mode === 'string') {
         el('dialect-mode').value = config.dialect.mode;
+      }
+      if (config.workspace && typeof config.workspace === 'object') {
+        if (Array.isArray(config.workspace.includePaths)) {
+          el('workspace-include-paths').value = config.workspace.includePaths.join('\n');
+        }
+        if (typeof config.workspace.filelist === 'string') {
+          el('workspace-filelist').value = config.workspace.filelist;
+        }
       }
     }
   }
@@ -361,15 +420,29 @@ endmodule
     return {
       format: {
         indentWidth: readIndentWidth(),
-        useTabs: !!el('use-tabs').checked
+        useTabs: !!el('use-tabs').checked,
+        alignPorts: !!el('align-ports').checked,
+        alignAssignments: !!el('align-assignments').checked,
+        spaceAroundOperators: !!el('space-around-operators').checked
       },
       features: {
         semanticTokens: !!el('feature-semantic-tokens').checked,
+        semanticTokensEnhanced: !!el('feature-semantic-tokens-enhanced').checked,
         completion: !!el('feature-completion').checked,
-        formatting: !!el('feature-formatting').checked
+        formatting: !!el('feature-formatting').checked,
+        diagnostics: !!el('feature-diagnostics').checked,
+        navigation: !!el('feature-navigation').checked,
+        refactor: !!el('feature-refactor').checked
       },
       dialect: {
         mode: String(el('dialect-mode').value)
+      },
+      workspace: {
+        includePaths: String(el('workspace-include-paths').value)
+          .split(/\r?\n/)
+          .map(function (line) { return line.trim(); })
+          .filter(function (line) { return line.length > 0; }),
+        filelist: String(el('workspace-filelist').value)
       }
     };
   }
@@ -462,7 +535,10 @@ endmodule
       code: String(el('preview-code').value),
       format: {
         indentWidth: readIndentWidth(),
-        useTabs: !!el('use-tabs').checked
+        useTabs: !!el('use-tabs').checked,
+        alignPorts: !!el('align-ports').checked,
+        alignAssignments: !!el('align-assignments').checked,
+        spaceAroundOperators: !!el('space-around-operators').checked
       },
       dialect: { mode: String(el('dialect-mode').value) },
       filename: String(el('preview-filename').value),
@@ -514,6 +590,9 @@ endmodule
   bindInput('preview-language-id', 'change', refreshPreview);
   bindInput('indent-width', 'input', refreshPreview);
   bindInput('use-tabs', 'change', refreshPreview);
+  bindInput('align-ports', 'change', refreshPreview);
+  bindInput('align-assignments', 'change', refreshPreview);
+  bindInput('space-around-operators', 'change', refreshPreview);
   bindInput('dialect-mode', 'change', refreshPreview);
 
   loadConfig();
