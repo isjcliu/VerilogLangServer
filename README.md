@@ -45,10 +45,7 @@ The binary is `target/debug/verilog-lang-server` (or `target/release/verilog-lan
 | `--no-open` | Do not open the browser automatically. |
 | `-h`, `--help` | Print usage and exit with code `0`. |
 
-Config file path priority: `--config` > `VERILOG_LS_CONFIG` > OS default:
-
-- Windows: `%APPDATA%\verilog-lang-server\config.json`
-- macOS / Linux: `$XDG_CONFIG_HOME/verilog-lang-server/config.json`, or `$HOME/.config/verilog-lang-server/config.json`
+Config file path priority: `--config` > `VERILOG_LS_CONFIG` > `config.json` in the same directory as the `verilog-lang-server` executable.
 
 ## Using the Configuration GUI
 

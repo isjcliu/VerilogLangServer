@@ -45,10 +45,7 @@ cargo test --locked
 | `--no-open` | 不自动打开浏览器。 |
 | `-h`、`--help` | 打印用法并以退出码 `0` 退出。 |
 
-配置文件路径优先级：`--config` > `VERILOG_LS_CONFIG` > 系统默认路径：
-
-- Windows：`%APPDATA%\verilog-lang-server\config.json`
-- macOS / Linux：`$XDG_CONFIG_HOME/verilog-lang-server/config.json`，或 `$HOME/.config/verilog-lang-server/config.json`
+配置文件路径优先级：`--config` > `VERILOG_LS_CONFIG` > `verilog-lang-server` 可执行文件所在目录下的 `config.json`。
 
 ## 使用配置 GUI
 

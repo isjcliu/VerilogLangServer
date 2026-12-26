@@ -1058,7 +1058,7 @@ fn parse_persisted_object(root: &Map<String, Value>) -> (PersistedConfig, Vec<St
 }
 
 /// Resolve the config file path with priority:
-/// CLI `--config` > `VERILOG_LS_CONFIG` > OS default config directory.
+/// CLI `--config` > `VERILOG_LS_CONFIG` > `config.json` next to the executable.
 ///
 /// Relative paths are converted to absolute paths against the current
 /// working directory so the returned path is always absolute when possible.
@@ -1084,44 +1084,20 @@ fn absolutize(path: PathBuf) -> PathBuf {
     }
 }
 
-/// OS default config file path (not affected by `VERILOG_LS_CONFIG`).
+/// Default config file path next to the running executable (not affected by `VERILOG_LS_CONFIG`).
 pub fn default_config_path() -> PathBuf {
     default_config_dir().join(CONFIG_FILE_NAME)
 }
 
-#[cfg(windows)]
 fn default_config_dir() -> PathBuf {
-    if let Some(appdata) = env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join(CONFIG_DIR_NAME);
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
         }
     }
-    if let Some(profile) = env::var_os("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile)
-                .join("AppData")
-                .join("Roaming")
-                .join(CONFIG_DIR_NAME);
-        }
-    }
-    PathBuf::from(".").join(CONFIG_DIR_NAME)
-}
-
-#[cfg(not(windows))]
-fn default_config_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join(CONFIG_DIR_NAME);
-        }
-    }
-    if let Some(home) = env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join(CONFIG_DIR_NAME);
-        }
-    }
-    PathBuf::from(".").join(".config").join(CONFIG_DIR_NAME)
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Strictly validate and atomically persist `config` to `path`.

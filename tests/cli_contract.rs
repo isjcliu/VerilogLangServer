@@ -174,7 +174,8 @@ fn test_gui_alias_and_config_path_precedence() {
         vec![("XDG_CONFIG_HOME", &fake_config_root), ("HOME", &fake_config_root)]
     };
 
-    // 2. No CLI --config, no VERILOG_LS_CONFIG -> simulated OS default dir.
+    // 2. No CLI --config, no VERILOG_LS_CONFIG -> config.json next to the executable.
+    let exe_default_config = Path::new(bin_path()).parent().unwrap().join("config.json");
     let default_gui = launch_gui(
         &["--gui", "--port", "0", "--no-open"],
         None,
@@ -182,8 +183,8 @@ fn test_gui_alias_and_config_path_precedence() {
     );
     assert_eq!(
         config_path_of(default_gui.port),
-        default_config.to_string_lossy(),
-        "default config path should live under simulated OS config root"
+        exe_default_config.to_string_lossy(),
+        "default config path should sit next to the running executable"
     );
 
     // 3. VERILOG_LS_CONFIG overrides the simulated OS default dir.

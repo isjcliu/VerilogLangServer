@@ -1131,10 +1131,15 @@ fn test_persisted_config_helpers_and_path_resolution() {
     assert!(relative.is_absolute(), "{}", relative.display());
     assert!(relative.ends_with("relative-config.json"));
 
-    // Default config location uses OS config directory and the fixed filename.
+    // Default config location sits next to the running executable with the fixed filename.
     let default = default_config_path();
     assert!(default.is_absolute(), "{}", default.display());
-    assert!(default.ends_with("verilog-lang-server/config.json") || default.ends_with("verilog-lang-server\\config.json"));
+    let expected_default = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("config.json");
+    assert_eq!(default, expected_default);
     assert_eq!(CONFIG_ENV_VAR, "VERILOG_LS_CONFIG");
 
     // InitFormatOptions still exposes the exact R1 default behavior.
