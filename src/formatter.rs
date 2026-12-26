@@ -14,6 +14,8 @@ pub struct ExtendedFormatConfig {
     pub align_ports: bool,
     pub align_assignments: bool,
     pub space_around_operators: bool,
+    pub indent_comments: bool,
+    pub align_comments: bool,
 }
 
 impl Default for ExtendedFormatConfig {
@@ -24,6 +26,8 @@ impl Default for ExtendedFormatConfig {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         }
     }
 }
@@ -36,6 +40,8 @@ impl From<FormatConfig> for ExtendedFormatConfig {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         }
     }
 }
@@ -591,6 +597,7 @@ pub fn format_text_detailed_extended(
 
     let mut stack: Vec<BlockKind> = Vec::new();
     let mut indented: Vec<String> = Vec::with_capacity(lines.len());
+    let mut line_depths: Vec<Option<usize>> = vec![None; lines.len()];
 
     for (idx, line) in lines.iter().enumerate() {
         let content = &text[line.start..line.content_end];
@@ -604,7 +611,20 @@ pub fn format_text_detailed_extended(
         };
 
         if !has_code[idx] {
-            indented.push(content.to_string());
+            if config.indent_comments
+                && !preserve[idx]
+                && !transform_protected[idx]
+                && is_single_line_comment_only(&line_tokens[idx], line)
+            {
+                let depth = stack.len();
+                line_depths[idx] = Some(depth);
+                let mut out_line = String::with_capacity(content.len() + 8);
+                push_indent(&mut out_line, depth, config);
+                out_line.push_str(&content[first_non_ws..]);
+                indented.push(out_line);
+            } else {
+                indented.push(content.to_string());
+            }
             continue;
         }
 
@@ -645,25 +665,18 @@ pub fn format_text_detailed_extended(
             }
         }
 
+        let Some(line_depth) = depth_before.checked_sub(leading_closers) else {
+            return FormatResult::aborted(text);
+        };
+        line_depths[idx] = Some(line_depth);
+
         if preserve[idx] {
             indented.push(content.to_string());
             continue;
         }
 
-        let Some(line_depth) = depth_before.checked_sub(leading_closers) else {
-            return FormatResult::aborted(text);
-        };
         let mut out_line = String::with_capacity(content.len() + 8);
-        if config.use_tabs {
-            for _ in 0..line_depth {
-                out_line.push('\t');
-            }
-        } else {
-            let spaces = line_depth * config.indent_width as usize;
-            for _ in 0..spaces {
-                out_line.push(' ');
-            }
-        }
+        push_indent(&mut out_line, line_depth, config);
         out_line.push_str(&content[first_non_ws..]);
         indented.push(out_line);
     }
@@ -694,6 +707,18 @@ pub fn format_text_detailed_extended(
         align_assignment_lines(&mut indented, &transform_protected, &has_code, dialect);
     }
 
+    // (5) trailing line comment alignment (strict identity when disabled)
+    if config.align_comments {
+        align_comment_lines(
+            &mut indented,
+            &transform_protected,
+            &preserve,
+            &has_code,
+            &line_depths,
+            dialect,
+        );
+    }
+
     let mut output = String::with_capacity(text.len() + 64);
     for (idx, line) in lines.iter().enumerate() {
         output.push_str(&indented[idx]);
@@ -704,6 +729,264 @@ pub fn format_text_detailed_extended(
         FormatResult::unchanged(text)
     } else {
         FormatResult::formatted(output)
+    }
+}
+
+fn push_indent(out: &mut String, depth: usize, config: ExtendedFormatConfig) {
+    if config.use_tabs {
+        for _ in 0..depth {
+            out.push('\t');
+        }
+    } else {
+        let spaces = depth * config.indent_width as usize;
+        for _ in 0..spaces {
+            out.push(' ');
+        }
+    }
+}
+
+/// True when every non-whitespace token on the physical line is a comment
+/// that starts and ends on this same physical line.
+fn is_single_line_comment_only(toks: &[Token], line: &PhysicalLine) -> bool {
+    let mut saw_comment = false;
+    for tok in toks {
+        match tok.kind {
+            TokenKind::Whitespace | TokenKind::Newline => {}
+            TokenKind::LineComment => {
+                if tok.start < line.start || tok.end > line.content_end {
+                    return false;
+                }
+                saw_comment = true;
+            }
+            TokenKind::BlockComment { closed: true } => {
+                if tok.start < line.start || tok.end > line.content_end {
+                    return false;
+                }
+                saw_comment = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_comment
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CommentAlignLine {
+    leading_ws_end: usize,
+    prefix_end_col: usize,
+    comment_start: usize,
+    escaped: bool,
+    line_depth: usize,
+}
+
+/// Compute byte spans `(start, end)` of Verilog attributes `(* ... *)` found
+/// on one physical line using the lossless lexer token stream. String
+/// literals, block comments, line comments, and escaped identifiers are single
+/// tokens, so delimiters inside them never open or close an attribute.
+/// Sensitivity wildcards `@(*)` are not attributes.
+fn attribute_spans(line: &str, tokens: &[Token]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut prev_sig: Option<&str> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if matches!(
+            tok.kind,
+            TokenKind::Whitespace
+                | TokenKind::Newline
+                | TokenKind::LineComment
+                | TokenKind::BlockComment { .. }
+        ) {
+            i += 1;
+            continue;
+        }
+        let slice = tok.slice(line);
+        if slice == "(" && i + 1 < tokens.len() {
+            let next = tokens[i + 1];
+            if next.slice(line) == "*"
+                && tok.end == next.start
+                && prev_sig != Some("@")
+            {
+                let start = tok.start;
+                let mut j = i + 2;
+                let mut closed: Option<(usize, usize)> = None;
+                while j + 1 < tokens.len() {
+                    let star = tokens[j];
+                    let paren = tokens[j + 1];
+                    if star.slice(line) == "*"
+                        && paren.slice(line) == ")"
+                        && star.end == paren.start
+                    {
+                        closed = Some((paren.end, j + 2));
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some((end, next_i)) = closed {
+                    spans.push((start, end));
+                    prev_sig = Some(")");
+                    i = next_i;
+                } else {
+                    // Unclosed on this line: conservatively span to EOL.
+                    spans.push((start, line.len()));
+                    prev_sig = Some(")");
+                    i = tokens.len();
+                }
+                continue;
+            }
+        }
+        prev_sig = Some(slice);
+        i += 1;
+    }
+    spans
+}
+
+/// Report whether byte offset `pos` (a `//` start) lies inside a same-line
+/// Verilog attribute `(* ... *)`, excluding sensitivity wildcard `@(*)`.
+fn position_in_attribute_span(line: &str, tokens: &[Token], pos: usize) -> bool {
+    attribute_spans(line, tokens)
+        .iter()
+        .any(|&(start, end)| pos >= start && pos < end)
+}
+
+fn analyze_comment_align_line(
+    line: &str,
+    dialect: Dialect,
+    line_depth: usize,
+) -> Option<CommentAlignLine> {
+    let tokens = lex(line, dialect);
+    let mut line_comment: Option<Token> = None;
+    let mut has_code = false;
+    for tok in &tokens {
+        match tok.kind {
+            TokenKind::BlockComment { closed: false }
+            | TokenKind::StringLiteral { closed: false } => return None,
+            TokenKind::LineComment => {
+                if line_comment.is_some() {
+                    return None;
+                }
+                line_comment = Some(*tok);
+            }
+            TokenKind::Whitespace | TokenKind::Newline | TokenKind::BlockComment { .. } => {}
+            TokenKind::DirectiveLine => return None,
+            _ => {
+                if line_comment.is_none() {
+                    has_code = true;
+                }
+            }
+        }
+    }
+    let lc = line_comment?;
+    if lc.end != line.len() || !has_code {
+        return None;
+    }
+    if position_in_attribute_span(line, &tokens, lc.start) {
+        return None;
+    }
+    let prefix = &line[..lc.start];
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_non_ws = tokens.iter().rfind(|t| {
+        t.start < lc.start
+            && !matches!(t.kind, TokenKind::Whitespace | TokenKind::Newline)
+    })?;
+    let escaped = last_non_ws.kind == TokenKind::EscapedIdentifier;
+    let leading_ws_end = line
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(line.len());
+    Some(CommentAlignLine {
+        leading_ws_end,
+        prefix_end_col: trimmed.chars().count(),
+        comment_start: lc.start,
+        escaped,
+        line_depth,
+    })
+}
+
+/// Step 5: align trailing `TokenKind::LineComment` columns for consecutive
+/// eligible lines sharing the same `(leading_ws_prefix, line_depth)`.
+fn align_comment_lines(
+    lines: &mut [String],
+    transform_protected: &[bool],
+    preserve: &[bool],
+    has_code: &[bool],
+    line_depths: &[Option<usize>],
+    dialect: Dialect,
+) {
+    let mut infos: Vec<Option<CommentAlignLine>> = vec![None; lines.len()];
+    for idx in 0..lines.len() {
+        if transform_protected[idx] || preserve[idx] || !has_code[idx] {
+            continue;
+        }
+        let Some(depth) = line_depths[idx] else {
+            continue;
+        };
+        infos[idx] = analyze_comment_align_line(&lines[idx], dialect, depth);
+    }
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some(first) = infos[i] else {
+            i += 1;
+            continue;
+        };
+        let depth = first.line_depth;
+        let leading_prefix = &lines[i][..first.leading_ws_end];
+        let mut j = i + 1;
+        while j < lines.len() {
+            let Some(info) = infos[j] else {
+                break;
+            };
+            if info.line_depth != depth
+                || &lines[j][..info.leading_ws_end] != leading_prefix
+            {
+                break;
+            }
+            j += 1;
+        }
+
+        if j - i >= 2 {
+            let mut max_prefix_end = 0usize;
+            for info in infos[i..j].iter().flatten() {
+                max_prefix_end = max_prefix_end.max(info.prefix_end_col);
+            }
+            let target_col = max_prefix_end + 1;
+            for idx in i..j {
+                let Some(info) = infos[idx] else {
+                    continue;
+                };
+                let line = &lines[idx];
+                let trimmed_prefix = line[..info.comment_start].trim_end_matches([' ', '\t']);
+                let comment_text = &line[info.comment_start..];
+                let mut new_line =
+                    String::with_capacity(trimmed_prefix.len() + comment_text.len() + 8);
+                new_line.push_str(trimmed_prefix);
+                if info.escaped {
+                    let after = &line[trimmed_prefix.len()..];
+                    let terminator = after
+                        .chars()
+                        .next()
+                        .filter(|c| *c == ' ' || *c == '\t')
+                        .unwrap_or(' ');
+                    new_line.push(terminator);
+                    let padding = target_col.saturating_sub(info.prefix_end_col + 1);
+                    for _ in 0..padding {
+                        new_line.push(' ');
+                    }
+                } else {
+                    let padding = target_col - info.prefix_end_col;
+                    for _ in 0..padding {
+                        new_line.push(' ');
+                    }
+                }
+                new_line.push_str(comment_text);
+                lines[idx] = new_line;
+            }
+        }
+        i = j;
     }
 }
 

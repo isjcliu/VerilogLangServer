@@ -60,6 +60,8 @@ pub struct InitFormatOptions {
     pub align_ports: InitSetting<bool>,
     pub align_assignments: InitSetting<bool>,
     pub space_around_operators: InitSetting<bool>,
+    pub indent_comments: InitSetting<bool>,
+    pub align_comments: InitSetting<bool>,
 }
 
 impl Default for InitFormatOptions {
@@ -70,6 +72,8 @@ impl Default for InitFormatOptions {
             align_ports: InitSetting::Unset,
             align_assignments: InitSetting::Unset,
             space_around_operators: InitSetting::Unset,
+            indent_comments: InitSetting::Unset,
+            align_comments: InitSetting::Unset,
         }
     }
 }
@@ -107,6 +111,8 @@ impl InitFormatOptions {
         let align_ports = parse_bool("alignPorts");
         let align_assignments = parse_bool("alignAssignments");
         let space_around_operators = parse_bool("spaceAroundOperators");
+        let indent_comments = parse_bool("indentComments");
+        let align_comments = parse_bool("alignComments");
 
         Self {
             indent_width,
@@ -114,6 +120,8 @@ impl InitFormatOptions {
             align_ports,
             align_assignments,
             space_around_operators,
+            indent_comments,
+            align_comments,
         }
     }
 
@@ -187,6 +195,8 @@ impl InitFormatOptions {
             align_ports: Self::resolve_ext_bool(self.align_ports),
             align_assignments: Self::resolve_ext_bool(self.align_assignments),
             space_around_operators: Self::resolve_ext_bool(self.space_around_operators),
+            indent_comments: Self::resolve_ext_bool(self.indent_comments),
+            align_comments: Self::resolve_ext_bool(self.align_comments),
         }
     }
 
@@ -199,6 +209,8 @@ impl InitFormatOptions {
             align_ports: Self::resolve_ext_bool(self.align_ports),
             align_assignments: Self::resolve_ext_bool(self.align_assignments),
             space_around_operators: Self::resolve_ext_bool(self.space_around_operators),
+            indent_comments: Self::resolve_ext_bool(self.indent_comments),
+            align_comments: Self::resolve_ext_bool(self.align_comments),
         }
     }
 }
@@ -263,6 +275,8 @@ pub struct FormatSettings {
     pub align_ports: bool,
     pub align_assignments: bool,
     pub space_around_operators: bool,
+    pub indent_comments: bool,
+    pub align_comments: bool,
 }
 
 impl Default for FormatSettings {
@@ -273,6 +287,8 @@ impl Default for FormatSettings {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         }
     }
 }
@@ -292,6 +308,8 @@ impl FormatSettings {
             align_ports: self.align_ports,
             align_assignments: self.align_assignments,
             space_around_operators: self.space_around_operators,
+            indent_comments: self.indent_comments,
+            align_comments: self.align_comments,
         }
     }
 }
@@ -354,7 +372,9 @@ impl AppConfig {
                 "useTabs": self.format.use_tabs,
                 "alignPorts": self.format.align_ports,
                 "alignAssignments": self.format.align_assignments,
-                "spaceAroundOperators": self.format.space_around_operators
+                "spaceAroundOperators": self.format.space_around_operators,
+                "indentComments": self.format.indent_comments,
+                "alignComments": self.format.align_comments
             },
             "features": {
                 "semanticTokens": self.features.semantic_tokens,
@@ -428,6 +448,8 @@ impl AppConfig {
                         | "alignPorts"
                         | "alignAssignments"
                         | "spaceAroundOperators"
+                        | "indentComments"
+                        | "alignComments"
                 ) {
                     fields.push(format!("format.{key}"));
                 }
@@ -450,6 +472,8 @@ impl AppConfig {
                 ("alignPorts", &mut format.align_ports),
                 ("alignAssignments", &mut format.align_assignments),
                 ("spaceAroundOperators", &mut format.space_around_operators),
+                ("indentComments", &mut format.indent_comments),
+                ("alignComments", &mut format.align_comments),
             ] {
                 match obj.get(key) {
                     Some(Value::Bool(b)) => *slot = *b,
@@ -632,6 +656,8 @@ pub struct PersistedFormat {
     pub align_ports: Option<bool>,
     pub align_assignments: Option<bool>,
     pub space_around_operators: Option<bool>,
+    pub indent_comments: Option<bool>,
+    pub align_comments: Option<bool>,
 }
 
 /// Partial persisted overrides for `features`.
@@ -697,6 +723,8 @@ impl PersistedConfig {
                 .format
                 .space_around_operators
                 .unwrap_or(baseline.space_around_operators),
+            indent_comments: self.format.indent_comments.unwrap_or(baseline.indent_comments),
+            align_comments: self.format.align_comments.unwrap_or(baseline.align_comments),
         }
     }
 
@@ -764,6 +792,14 @@ impl PersistedConfig {
                     .format
                     .space_around_operators
                     .unwrap_or(defaults.format.space_around_operators),
+                indent_comments: self
+                    .format
+                    .indent_comments
+                    .unwrap_or(defaults.format.indent_comments),
+                align_comments: self
+                    .format
+                    .align_comments
+                    .unwrap_or(defaults.format.align_comments),
             },
             features: FeatureSettings {
                 semantic_tokens: self
@@ -933,6 +969,8 @@ fn parse_persisted_object(root: &Map<String, Value>) -> (PersistedConfig, Vec<St
                     "spaceAroundOperators",
                     &mut persisted.format.space_around_operators,
                 ),
+                ("indentComments", &mut persisted.format.indent_comments),
+                ("alignComments", &mut persisted.format.align_comments),
             ] {
                 match obj.get(key) {
                     None => {}

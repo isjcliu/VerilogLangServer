@@ -206,6 +206,8 @@ fn test_reset_rejects_truncated_and_non_empty_bodies() {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };

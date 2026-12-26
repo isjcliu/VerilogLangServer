@@ -571,6 +571,8 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
                 | "alignPorts"
                 | "alignAssignments"
                 | "spaceAroundOperators"
+                | "indentComments"
+                | "alignComments"
         ) {
             return Err(format!("未知字段: format.{key}"));
         }
@@ -595,6 +597,8 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
     let align_ports = parse_optional_bool("alignPorts")?;
     let align_assignments = parse_optional_bool("alignAssignments")?;
     let space_around_operators = parse_optional_bool("spaceAroundOperators")?;
+    let indent_comments = parse_optional_bool("indentComments")?;
+    let align_comments = parse_optional_bool("alignComments")?;
 
     let dialect_obj = root
         .get("dialect")
@@ -631,6 +635,8 @@ fn parse_preview_request(body: &[u8]) -> Result<PreviewParams, String> {
             align_ports,
             align_assignments,
             space_around_operators,
+            indent_comments,
+            align_comments,
         },
         dialect_mode,
         filename,

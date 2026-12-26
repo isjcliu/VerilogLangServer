@@ -78,7 +78,9 @@ pub fn config_value_with_diagnostics(
             "useTabs": use_tabs,
             "alignPorts": false,
             "alignAssignments": false,
-            "spaceAroundOperators": false
+            "spaceAroundOperators": false,
+            "indentComments": false,
+            "alignComments": false
         },
         "features": {
             "semanticTokens": semantic_tokens,

@@ -454,6 +454,8 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };
@@ -481,6 +483,8 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..cfg2.clone()
     };
@@ -502,6 +506,8 @@ fn test_atomic_write_auto_creates_parents_replaces_and_is_immediately_visible() 
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..cfg2.clone()
     };
@@ -558,6 +564,8 @@ fn test_atomic_replace_failure_preserves_existing_file_bytes() {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };
@@ -571,6 +579,8 @@ fn test_atomic_replace_failure_preserves_existing_file_bytes() {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };
@@ -1077,6 +1087,8 @@ fn test_persisted_config_helpers_and_path_resolution() {
             align_ports: None,
             align_assignments: None,
             space_around_operators: None,
+            indent_comments: None,
+            align_comments: None,
         },
         features: PersistedFeatures {
             semantic_tokens: Some(false),

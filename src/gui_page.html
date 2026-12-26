@@ -206,6 +206,14 @@
       <input id="space-around-operators" name="spaceAroundOperators" type="checkbox">
       二元运算符两侧加空格（spaceAroundOperators）
     </label>
+    <label class="checkbox-label" for="indent-comments">
+      <input id="indent-comments" name="indentComments" type="checkbox">
+      纯注释行跟随块缩进（indentComments）
+    </label>
+    <label class="checkbox-label" for="align-comments">
+      <input id="align-comments" name="alignComments" type="checkbox">
+      连续行尾注释自动列对齐（alignComments）
+    </label>
   </section>
 
   <section class="card" aria-labelledby="features-title">
@@ -296,6 +304,9 @@ output logic [7:0] wide_out
 wire [7:0] wide_mid;
 assign wide_mid=wide_out+1;
 assign wide_out=wide_mid;
+wire a=1; // short
+wire longer_name=2; // long
+// unindented module comment
 top u_child(
 .clk(clk),
 .long_port_name(rst_n)
@@ -384,6 +395,8 @@ endmodule
         el('align-ports').checked = !!config.format.alignPorts;
         el('align-assignments').checked = !!config.format.alignAssignments;
         el('space-around-operators').checked = !!config.format.spaceAroundOperators;
+        el('indent-comments').checked = !!config.format.indentComments;
+        el('align-comments').checked = !!config.format.alignComments;
       }
       if (config.features && typeof config.features === 'object') {
         el('feature-semantic-tokens').checked = !!config.features.semanticTokens;
@@ -423,7 +436,9 @@ endmodule
         useTabs: !!el('use-tabs').checked,
         alignPorts: !!el('align-ports').checked,
         alignAssignments: !!el('align-assignments').checked,
-        spaceAroundOperators: !!el('space-around-operators').checked
+        spaceAroundOperators: !!el('space-around-operators').checked,
+        indentComments: !!el('indent-comments').checked,
+        alignComments: !!el('align-comments').checked
       },
       features: {
         semanticTokens: !!el('feature-semantic-tokens').checked,
@@ -538,7 +553,9 @@ endmodule
         useTabs: !!el('use-tabs').checked,
         alignPorts: !!el('align-ports').checked,
         alignAssignments: !!el('align-assignments').checked,
-        spaceAroundOperators: !!el('space-around-operators').checked
+        spaceAroundOperators: !!el('space-around-operators').checked,
+        indentComments: !!el('indent-comments').checked,
+        alignComments: !!el('align-comments').checked
       },
       dialect: { mode: String(el('dialect-mode').value) },
       filename: String(el('preview-filename').value),
@@ -593,6 +610,8 @@ endmodule
   bindInput('align-ports', 'change', refreshPreview);
   bindInput('align-assignments', 'change', refreshPreview);
   bindInput('space-around-operators', 'change', refreshPreview);
+  bindInput('indent-comments', 'change', refreshPreview);
+  bindInput('align-comments', 'change', refreshPreview);
   bindInput('dialect-mode', 'change', refreshPreview);
 
   loadConfig();

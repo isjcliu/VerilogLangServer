@@ -2,14 +2,14 @@
 
 [英文文档 / English documentation](README.md)
 
-一个使用 Rust 实现的独立 **Verilog（IEEE 1364-2005）** 与 **SystemVerilog（IEEE 1800-2017）** 语言服务器（LSP）。
+**Verilog/SystemVerilog** 语言服务器。
 
 ## 功能特性
 
 - **语义高亮**：默认按方言仅高亮关键字（不会误着色宏或系统任务）；启用 `features.semanticTokensEnhanced` 后提供细粒度 8 类高亮（关键字、类型、参数、变量、属性、宏、函数、类），宏着色为 `MACRO`、系统任务/函数着色为 `FUNCTION`，并正确忽略注释、字符串与非宏编译指令。
 - **关键字补全**：按方言提供关键字补全，并支持上下文智能补全：行中宏名、例化命名端口、模块内符号（含局部遮蔽）与模块项起点例化模板。
 - **安全重构**：支持 `textDocument/prepareRename` + `textDocument/rename`（模块、端口、信号、参数、局部变量、`function`/`task` 与宏，保守安全校验）；支持 `textDocument/codeAction` 快速修复（缺失命名端口、未驱动网络、孤立未使用信号）。
-- **代码格式化**：为标准块（`module`、`begin`/`end`、`case`、`function`、`task`、`generate`、`interface`、`package`）安全调整缩进，支持缩进宽度与 Tab 配置；可选高级格式化（`alignPorts`、`alignAssignments`、`spaceAroundOperators`）与 `textDocument/rangeFormatting` 范围格式化。不平衡或不安全输入保持原文不变。
+- **代码格式化**：为标准块（`module`、`begin`/`end`、`case`、`function`、`task`、`generate`、`interface`、`package`）安全调整缩进，支持缩进宽度与 Tab 配置；可选高级格式化（`alignPorts`、`alignAssignments`、`spaceAroundOperators`、`indentComments`、`alignComments`）与 `textDocument/rangeFormatting` 范围格式化。不平衡或不安全输入保持原文不变。
 - **静态诊断**（`textDocument/publishDiagnostics`）：
   - `VLS001` — 块不匹配或未闭合块
   - `VLS002` — 未闭合块注释或字符串
@@ -58,11 +58,11 @@ verilog-lang-server gui
 启动后会向 stdout 输出完整访问 URL（例如 `http://127.0.0.1:<port>/`）；未传 `--no-open` 时会自动打开默认浏览器。页面可执行以下操作：
 
 - 查看配置文件路径、持久化状态与非法配置告警。
-- 设置 `indentWidth`、`useTabs`、`alignPorts`、`alignAssignments`、`spaceAroundOperators`、功能开关（`semanticTokens`、`semanticTokensEnhanced`、`completion`、`formatting`、`diagnostics`、`navigation`、`refactor`）、方言模式与工程索引（`workspace.includePaths`、`workspace.filelist`）。
+- 设置 `indentWidth`、`useTabs`、`alignPorts`、`alignAssignments`、`spaceAroundOperators`、`indentComments`、`alignComments`、功能开关（`semanticTokens`、`semanticTokensEnhanced`、`completion`、`formatting`、`diagnostics`、`navigation`、`refactor`）、方言模式与工程索引（`workspace.includePaths`、`workspace.filelist`）。
 - 点击**保存**写入完整配置，或点击**恢复默认**删除持久化配置文件并恢复默认值。
 - 在实时预览区编辑 Verilog / SystemVerilog 代码，选择文件名 / `languageId` 语境，查看 `formatted` / `unchanged` / `aborted` 三态预览结果。
 
-保存完整配置会把 `format.*` 选项（`indentWidth`、`useTabs`、`alignPorts`、`alignAssignments`、`spaceAroundOperators`）写入配置文件，因此会覆盖编辑器的缩进设置；点击“恢复默认”删除该文件后即恢复编辑器优先级。
+保存完整配置会把 `format.*` 选项（`indentWidth`、`useTabs`、`alignPorts`、`alignAssignments`、`spaceAroundOperators`、`indentComments`、`alignComments`）写入配置文件，因此会覆盖编辑器的缩进设置；点击“恢复默认”删除该文件后即恢复编辑器优先级。
 
 ## 配置文件
 
@@ -73,7 +73,9 @@ verilog-lang-server gui
     "useTabs": false,
     "alignPorts": false,
     "alignAssignments": false,
-    "spaceAroundOperators": false
+    "spaceAroundOperators": false,
+    "indentComments": false,
+    "alignComments": false
   },
   "features": {
     "semanticTokens": true,
@@ -101,6 +103,8 @@ verilog-lang-server gui
 | `format.alignPorts` | `true` / `false`（旧配置可省略） | `false` |
 | `format.alignAssignments` | `true` / `false`（旧配置可省略） | `false` |
 | `format.spaceAroundOperators` | `true` / `false`（旧配置可省略） | `false` |
+| `format.indentComments` | `true` / `false`（旧配置可省略） | `false` |
+| `format.alignComments` | `true` / `false`（旧配置可省略） | `false` |
 | `features.semanticTokens` | `true` / `false` | `true` |
 | `features.semanticTokensEnhanced` | `true` / `false`（旧配置可省略） | `false` |
 | `features.completion` | `true` / `false` | `true` |
@@ -112,7 +116,7 @@ verilog-lang-server gui
 | `workspace.includePaths` | 字符串数组，最多 64 项非空路径（相对各工作区根目录） | `[]` |
 | `workspace.filelist` | 文件列表路径（`""` 表示未配置；支持 `+incdir+`、`-I`、源路径与引号路径） | `""` |
 
-格式化优先级：持久化配置中有效的 `format` 字段 > `initializationOptions.format`（有效时）> LSP 格式化请求选项（仅 `indentWidth`/`useTabs`）> 内置默认。其余功能开关、`dialect.mode` 与 `workspace` 在每次 LSP 事件/请求时重新读取配置文件，修改后即时生效，无需重启（工作区配置变化会重建索引并刷新受影响的诊断）。
+格式化优先级：持久化配置中有效的 `format` 字段 > `initializationOptions.format`（有效时）> LSP 格式化请求选项（仅 `indentWidth`/`useTabs`）> 内置默认。`indentComments`/`alignComments` 仅读取配置文件与 `initializationOptions.format`，不读取 LSP `FormattingOptions.properties`。其余功能开关、`dialect.mode` 与 `workspace` 在每次 LSP 事件/请求时重新读取配置文件，修改后即时生效，无需重启（工作区配置变化会重建索引并刷新受影响的诊断）。
 
 ## 编辑器接入
 
@@ -171,3 +175,7 @@ vim.lsp.start({
 ```
 
 具体设置键名取决于所选扩展；语言 ID 使用 `verilog` 与 `systemverilog`。
+
+## 许可证
+
+MIT License — 详见 [LICENSE](LICENSE)。

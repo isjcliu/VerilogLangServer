@@ -2,14 +2,14 @@
 
 [中文文档 / Chinese documentation](README_ZH.md)
 
-A standalone Rust Language Server (LSP) for **Verilog (IEEE 1364-2005)** and **SystemVerilog (IEEE 1800-2017)**.
+**A Verilog/SystemVerilog**  Language Server (LSP).
 
 ## Features
 
 - **Semantic highlighting**: dialect-aware keyword tokens by default (only keywords; macros and system tasks are not mis-highlighted). Enable fine-grained 8-class semantic tokens (`features.semanticTokensEnhanced`: keyword, type, parameter, variable, property, macro, function, class) to color macros as `MACRO` and system tasks/functions as `FUNCTION`, while correctly ignoring comments, strings, and non-macro directives.
 - **Keyword completion**: dialect-aware keyword completion plus context-aware workspace completion: mid-line macro names, named port connections inside instantiations, module-local symbols with shadowing, and module item instantiation templates.
 - **Safe refactoring**: `textDocument/prepareRename` + `textDocument/rename` for modules, ports, signals, parameters, locals, functions/tasks, and macros with strict conservative safety checks; quick fixes (`textDocument/codeAction`) for missing named ports, undriven nets, and isolated unused signals.
-- **Code formatting**: safe indentation for standard blocks (`module`, `begin`/`end`, `case`, `function`, `task`, `generate`, `interface`, `package`) with configurable indentation width and tabs; optional advanced formatting (`alignPorts`, `alignAssignments`, `spaceAroundOperators`) and `textDocument/rangeFormatting`. Unsafe or unbalanced inputs are left unchanged.
+- **Code formatting**: safe indentation for standard blocks (`module`, `begin`/`end`, `case`, `function`, `task`, `generate`, `interface`, `package`) with configurable indentation width and tabs; optional advanced formatting (`alignPorts`, `alignAssignments`, `spaceAroundOperators`, `indentComments`, `alignComments`) and `textDocument/rangeFormatting`. Unsafe or unbalanced inputs are left unchanged.
 - **Static diagnostics** (`textDocument/publishDiagnostics`):
   - `VLS001` — block mismatch or unclosed block
   - `VLS002` — unclosed block comment or string
@@ -58,11 +58,11 @@ verilog-lang-server gui
 A line with the full URL (for example `http://127.0.0.1:<port>/`) is printed to stdout; the default browser opens automatically unless `--no-open` is passed. The page lets you:
 
 - View the config file path, persisted status, and any invalid-file warning.
-- Set `indentWidth`, `useTabs`, `alignPorts`, `alignAssignments`, `spaceAroundOperators`, feature switches (`semanticTokens`, `semanticTokensEnhanced`, `completion`, `formatting`, `diagnostics`, `navigation`, `refactor`), dialect mode, and workspace indexing (`workspace.includePaths`, `workspace.filelist`).
+- Set `indentWidth`, `useTabs`, `alignPorts`, `alignAssignments`, `spaceAroundOperators`, `indentComments`, `alignComments`, feature switches (`semanticTokens`, `semanticTokensEnhanced`, `completion`, `formatting`, `diagnostics`, `navigation`, `refactor`), dialect mode, and workspace indexing (`workspace.includePaths`, `workspace.filelist`).
 - **Save** the full config, or **Reset** to defaults (deletes the persisted config file).
 - Edit Verilog / SystemVerilog code in the live preview area with filename / `languageId` context and see `formatted` / `unchanged` / `aborted` status.
 
-Saving writes `format.*` options (`indentWidth`, `useTabs`, `alignPorts`, `alignAssignments`, `spaceAroundOperators`) to the config file, so they override the editor's indentation settings. Resetting deletes the file and restores editor priority.
+Saving writes `format.*` options (`indentWidth`, `useTabs`, `alignPorts`, `alignAssignments`, `spaceAroundOperators`, `indentComments`, `alignComments`) to the config file, so they override the editor's indentation settings. Resetting deletes the file and restores editor priority.
 
 ## Configuration File
 
@@ -73,7 +73,9 @@ Saving writes `format.*` options (`indentWidth`, `useTabs`, `alignPorts`, `align
     "useTabs": false,
     "alignPorts": false,
     "alignAssignments": false,
-    "spaceAroundOperators": false
+    "spaceAroundOperators": false,
+    "indentComments": false,
+    "alignComments": false
   },
   "features": {
     "semanticTokens": true,
@@ -101,6 +103,8 @@ Saving writes `format.*` options (`indentWidth`, `useTabs`, `alignPorts`, `align
 | `format.alignPorts` | `true` / `false` (optional in older configs) | `false` |
 | `format.alignAssignments` | `true` / `false` (optional in older configs) | `false` |
 | `format.spaceAroundOperators` | `true` / `false` (optional in older configs) | `false` |
+| `format.indentComments` | `true` / `false` (optional in older configs) | `false` |
+| `format.alignComments` | `true` / `false` (optional in older configs) | `false` |
 | `features.semanticTokens` | `true` / `false` | `true` |
 | `features.semanticTokensEnhanced` | `true` / `false` (optional in older configs) | `false` |
 | `features.completion` | `true` / `false` | `true` |
@@ -112,7 +116,7 @@ Saving writes `format.*` options (`indentWidth`, `useTabs`, `alignPorts`, `align
 | `workspace.includePaths` | string array, up to 64 non-empty paths (relative to each workspace root) | `[]` |
 | `workspace.filelist` | path to a filelist (`""` disables; `+incdir+`, `-I`, source paths, quoted paths supported) | `""` |
 
-Formatting priority: valid persisted `format` fields override `initializationOptions.format` (if valid) > LSP formatting request options (`indentWidth`/`useTabs` only) > built-in default. Other switches, `dialect.mode`, and `workspace` are read from the config file on every LSP event/request, so changes take effect immediately without restarting (workspace changes rebuild the index and refresh affected diagnostics).
+Formatting priority: valid persisted `format` fields override `initializationOptions.format` (if valid) > LSP formatting request options (`indentWidth`/`useTabs` only) > built-in default. `indentComments`/`alignComments` are read only from the config file and `initializationOptions.format`, never from LSP `FormattingOptions.properties`. Other switches, `dialect.mode`, and `workspace` are read from the config file on every LSP event/request, so changes take effect immediately without restarting (workspace changes rebuild the index and refresh affected diagnostics).
 
 ## Editor Integration
 
@@ -171,3 +175,7 @@ Use a generic LSP client extension (VS Code has no built-in generic stdio LSP cl
 ```
 
 The exact setting names depend on the extension; use language IDs `verilog` and `systemverilog`.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

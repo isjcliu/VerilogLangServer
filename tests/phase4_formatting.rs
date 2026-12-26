@@ -29,6 +29,8 @@ fn ext(
         align_ports,
         align_assignments,
         space_around_operators,
+        indent_comments: false,
+        align_comments: false,
     }
 }
 
@@ -621,6 +623,8 @@ fn test_extended_formatting_lsp_config_priority_and_range_protocol() {
         align_ports: true,
         align_assignments: false,
         space_around_operators: false,
+        indent_comments: false,
+        align_comments: false,
     };
     disabled_cfg.features.formatting = false;
     save_config_atomic(&config_path, &disabled_cfg).unwrap();
@@ -642,6 +646,8 @@ fn test_extended_formatting_lsp_config_priority_and_range_protocol() {
         align_ports: true,
         align_assignments: false,
         space_around_operators: false,
+        indent_comments: false,
+        align_comments: false,
     };
     save_config_atomic(&config_path, &cfg).unwrap();
     for bad_range in [
@@ -1014,12 +1020,14 @@ fn test_http_config_and_preview_phase4_compatibility_and_gui_assets() {
 
     let initial = http(port, "GET", "/api/config", &host, &[], &[]);
     let cfg = initial.json()["config"].clone();
-    assert_eq!(cfg["format"].as_object().unwrap().len(), 5);
+    assert_eq!(cfg["format"].as_object().unwrap().len(), 7);
     assert_eq!(cfg["features"].as_object().unwrap().len(), 7);
     for key in [
         "alignPorts",
         "alignAssignments",
         "spaceAroundOperators",
+        "indentComments",
+        "alignComments",
     ] {
         assert_eq!(cfg["format"][key], false);
     }
@@ -1034,12 +1042,12 @@ fn test_http_config_and_preview_phase4_compatibility_and_gui_assets() {
     let reply = put_config(port, &token, &legacy);
     assert_eq!(reply.status, 200, "{}", reply.text());
     let body = reply.json();
-    assert_eq!(body["config"]["format"].as_object().unwrap().len(), 5);
+    assert_eq!(body["config"]["format"].as_object().unwrap().len(), 7);
     assert_eq!(body["config"]["features"].as_object().unwrap().len(), 7);
     assert_eq!(body["config"]["format"]["alignPorts"], false);
     assert_eq!(body["config"]["features"]["semanticTokensEnhanced"], false);
     let disk: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(disk["format"].as_object().unwrap().len(), 5);
+    assert_eq!(disk["format"].as_object().unwrap().len(), 7);
     assert_eq!(disk["features"].as_object().unwrap().len(), 7);
 
     let mut enabled = legacy.clone();

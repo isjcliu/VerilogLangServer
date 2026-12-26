@@ -190,6 +190,8 @@ fn test_host_origin_fetch_site_and_token_protection() {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };
@@ -1283,6 +1285,8 @@ fn test_write_endpoints_full_origin_and_token_negative_matrix() {
             align_ports: false,
             align_assignments: false,
             space_around_operators: false,
+            indent_comments: false,
+            align_comments: false,
         },
         ..AppConfig::default()
     };
