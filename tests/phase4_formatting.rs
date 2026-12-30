@@ -247,7 +247,8 @@ fn test_align_assignments_standalone_rhs_preservation_and_all_combinations_idemp
     let out = format_text_extended(cross, Dialect::Verilog, ext(2, false, true, false)).unwrap();
     assert!(out.contains("\n  <= b)\n"), "{out}");
     assert!(!out.contains("  <=  b)"), "{out}");
-    assert!(out.contains("\n  x =1;\n"), "{out}");
+    assert!(out.contains("\n    x=1;\n"), "{out}");
+    assert!(out.contains("\n  y=2;\n"), "{out}");
 
     // All 8 boolean combinations are idempotent.
     let sample = concat!(

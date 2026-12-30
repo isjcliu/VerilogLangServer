@@ -120,6 +120,19 @@ pub enum InstantiationIssue {
         port_count: usize,
         index: usize,
     },
+    UnknownPort {
+        range: (usize, usize),
+        instance: String,
+        module_name: String,
+        port_name: String,
+    },
+}
+
+/// Undeclared signal or port reference discovered in Pass 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeclaredRef {
+    pub name: String,
+    pub range: (usize, usize),
 }
 
 /// Pass 2 analysis result for one module.
@@ -129,6 +142,7 @@ pub struct ModuleAnalysis {
     pub has_conditional_compilation: bool,
     pub signals: Vec<SignalInfo>,
     pub instantiation_issues: Vec<InstantiationIssue>,
+    pub undeclared_refs: Vec<UndeclaredRef>,
     /// Names of modules instantiated anywhere in this module.
     pub instantiated_modules: HashSet<String>,
 }
@@ -563,6 +577,54 @@ fn is_name(tok: &SigToken<'_>) -> bool {
     matches!(tok.kind, TokenKind::Identifier | TokenKind::EscapedIdentifier)
 }
 
+fn skip_directives(toks: &[SigToken<'_>], mut idx: usize, end: usize) -> usize {
+    while idx < end && toks[idx].kind == TokenKind::DirectiveLine {
+        idx += 1;
+    }
+    idx
+}
+
+fn skip_end_label(toks: &[SigToken<'_>], p: usize, end: usize) -> usize {
+    let p = skip_directives(toks, p, end);
+    if p + 1 < end && toks[p].text == ":" && is_name(&toks[p + 1]) {
+        return skip_directives(toks, p + 2, end);
+    }
+    p
+}
+
+fn trim_segment_directives(toks: &[SigToken<'_>], mut seg: Segment) -> Segment {
+    seg.start = skip_directives(toks, seg.start, seg.end);
+    while seg.end > seg.start && toks[seg.end - 1].kind == TokenKind::DirectiveLine {
+        seg.end -= 1;
+    }
+    seg
+}
+
+fn parse_inline_struct_enum_decl(
+    toks: &[SigToken<'_>],
+    start: usize,
+    end: usize,
+) -> Option<(Vec<Declarator>, usize, DeclMeta, Vec<String>)> {
+    if start >= end || !matches!(toks[start].text, "struct" | "union" | "enum") {
+        return None;
+    }
+    let open = (start..end).find(|&i| toks[i].text == "{")?;
+    let close = find_matching_bounded(toks, open, "{", "}", end)?;
+    let mut members = Vec::new();
+    if toks[start].text == "enum" {
+        for seg in split_top_level_segments(toks, open + 1, close) {
+            let seg = trim_segment_directives(toks, seg);
+            if seg.start < seg.end && is_name(&toks[seg.start]) {
+                members.push(toks[seg.start].text.to_string());
+            }
+        }
+    }
+    let (decls, next, _, mut meta) =
+        parse_declaration_with_net(toks, close + 1, end, NetType::Other);
+    meta.packed = PackedDims::Unknown;
+    Some((decls, next, meta, members))
+}
+
 fn is_type_or_qualifier_word(text: &str) -> bool {
     matches!(
         text,
@@ -890,8 +952,7 @@ fn parse_bracket_dims(toks: &[SigToken<'_>], open_idx: usize, close_idx: usize) 
     PackedDims::Unknown
 }
 
-fn parse_port_list(toks: &[SigToken<'_>], start: usize, end: usize) -> Vec<PortInfo> {
-    let segments = split_top_level_segments(toks, start, end);
+fn parse_port_list(toks: &[SigToken<'_>], start: usize, end: usize) -> Vec<PortInfo> {    let segments = split_top_level_segments(toks, start, end);
     if segments.is_empty() {
         return Vec::new();
     }
@@ -962,7 +1023,27 @@ fn parse_port_list(toks: &[SigToken<'_>], start: usize, end: usize) -> Vec<PortI
     ports
 }
 
-#[derive(Debug, Clone, Copy)]
+fn collect_port_dimension_ranges(
+    toks: &[SigToken<'_>],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for seg in split_top_level_segments(toks, start, end) {
+        let seg = trim_segment_directives(toks, seg);
+        if seg.start >= seg.end {
+            continue;
+        }
+        let (decls, _, _, meta) = parse_declaration(toks, seg.start, seg.end);
+        ranges.extend(meta.dim_ranges);
+        for d in decls {
+            ranges.extend(d.dim_ranges);
+        }
+    }
+    ranges
+}
+
+#[derive(Debug, Clone)]
 struct DeclMeta {
     direction: Option<PortDirection>,
     is_supply: bool,
@@ -970,6 +1051,7 @@ struct DeclMeta {
     packed: PackedDims,
     net_type: NetType,
     has_unpacked_dims: bool,
+    dim_ranges: Vec<(usize, usize)>,
 }
 
 impl Default for DeclMeta {
@@ -981,6 +1063,7 @@ impl Default for DeclMeta {
             packed: PackedDims::Scalar,
             net_type: NetType::None,
             has_unpacked_dims: false,
+            dim_ranges: Vec::new(),
         }
     }
 }
@@ -990,6 +1073,7 @@ struct Declarator {
     name_idx: usize,
     init_range: Option<(usize, usize)>,
     unpacked: bool,
+    dim_ranges: Vec<(usize, usize)>,
 }
 
 /// Scan an expression until a top-level delimiter/boundary. Does not consume
@@ -1103,6 +1187,7 @@ fn parse_declaration_with_net(
         }
         if txt == "[" {
             if let Some(c) = find_matching_bounded(toks, i, "[", "]", end) {
+                meta.dim_ranges.push((i + 1, c));
                 let dim = parse_bracket_dims(toks, i, c);
                 meta.packed = if meta.packed == PackedDims::Scalar {
                     dim
@@ -1138,9 +1223,11 @@ fn parse_declaration_with_net(
             let name_idx = i;
             i += 1;
             let mut unpacked = false;
+            let mut dim_ranges = Vec::new();
             while i < end && toks[i].text == "[" {
                 unpacked = true;
                 if let Some(c) = find_matching_bounded(toks, i, "[", "]", end) {
+                    dim_ranges.push((i + 1, c));
                     i = c + 1;
                 } else {
                     i = end;
@@ -1159,6 +1246,7 @@ fn parse_declaration_with_net(
                 name_idx,
                 init_range,
                 unpacked,
+                dim_ranges,
             });
             if i < end && toks[i].text == "," {
                 i += 1;
@@ -1254,6 +1342,8 @@ struct ParsedModule {
     body_start_byte: usize,
     end_idx: usize,
     ports: Vec<PortInfo>,
+    port_dim_ranges: Vec<(usize, usize)>,
+    header_params: Vec<(String, (usize, usize))>,
     has_conditional: bool,
 }
 
@@ -1306,10 +1396,37 @@ fn parse_modules(
             String::new()
         };
 
+        let mut header_params = Vec::new();
         if j < limit && toks[j].text == "#" {
             j += 1;
             if j < limit && toks[j].text == "(" {
                 if let Some(c) = find_matching_bounded(toks, j, "(", ")", limit) {
+                    for seg in split_top_level_segments(toks, j + 1, c) {
+                        let mut p_end = seg.end;
+                        for (k, tok) in toks.iter().enumerate().take(seg.end).skip(seg.start) {
+                            if tok.text == "=" {
+                                p_end = k;
+                                break;
+                            }
+                        }
+                        let mut k = p_end;
+                        while k > seg.start {
+                            k -= 1;
+                            if toks[k].text == "]" {
+                                if let Some(open) = (seg.start..k).rev().find(|&m| toks[m].text == "[") {
+                                    k = open;
+                                    continue;
+                                }
+                            }
+                            if is_name(&toks[k]) && !is_decl_prefix_word(toks[k].text) {
+                                header_params.push((
+                                    toks[k].text.to_string(),
+                                    (toks[k].start, toks[k].end),
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     j = c + 1;
                 } else {
                     j = limit;
@@ -1361,8 +1478,13 @@ fn parse_modules(
             end_idx = limit;
         }
 
+        let mut port_dim_ranges = Vec::new();
         let mut ports = match port_range {
-            Some((ps, pe)) => parse_port_list(toks, ps, pe.min(limit)),
+            Some((ps, pe)) => {
+                let pe = pe.min(limit);
+                port_dim_ranges = collect_port_dimension_ranges(toks, ps, pe);
+                parse_port_list(toks, ps, pe)
+            }
             None => Vec::new(),
         };
         if ports.iter().any(|p| p.direction.is_none()) {
@@ -1396,6 +1518,8 @@ fn parse_modules(
             body_start_byte,
             end_idx,
             ports,
+            port_dim_ranges,
+            header_params,
             has_conditional,
         });
 
@@ -1508,6 +1632,7 @@ pub fn analyze_document_with_signatures(
                 has_conditional_compilation: true,
                 signals: Vec::new(),
                 instantiation_issues: Vec::new(),
+                undeclared_refs: Vec::new(),
                 instantiated_modules: HashSet::new(),
             });
             continue;
@@ -1520,6 +1645,7 @@ pub fn analyze_document_with_signatures(
             has_conditional_compilation: false,
             signals: analyzer.symbols,
             instantiation_issues: analyzer.issues,
+            undeclared_refs: analyzer.undeclared_refs,
             instantiated_modules: analyzer.instantiated_modules,
         });
     }
@@ -1550,8 +1676,13 @@ struct ModuleAnalyzer<'t, 's> {
     symbols: Vec<SignalInfo>,
     index: HashMap<String, usize>,
     scopes: Vec<HashSet<String>>,
+    scope_has_import: Vec<bool>,
     issues: Vec<InstantiationIssue>,
     instantiated_modules: HashSet<String>,
+    known_names: HashSet<String>,
+    pending_refs: Vec<(String, (usize, usize))>,
+    undeclared_refs: Vec<UndeclaredRef>,
+    has_package_import: bool,
     /// References to not-yet-declared module symbols are recorded and applied
     /// after the whole module body has been scanned (module items may appear
     /// in any order, e.g. instances before host signal declarations).
@@ -1566,18 +1697,36 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         signatures: &'t HashMap<String, ModuleSignature>,
         pm: &ParsedModule,
     ) -> Self {
+        let known_names = HashSet::new();
         let mut analyzer = Self {
             toks,
             signatures,
             symbols: Vec::new(),
             index: HashMap::new(),
             scopes: Vec::new(),
+            scope_has_import: Vec::new(),
             issues: Vec::new(),
             instantiated_modules: HashSet::new(),
+            known_names,
+            pending_refs: Vec::new(),
+            undeclared_refs: Vec::new(),
+            has_package_import: false,
             pending_drive: HashSet::new(),
             pending_read: HashSet::new(),
             pending_all_both: false,
         };
+        for (pname, prange) in &pm.header_params {
+            let meta = DeclMeta {
+                direction: None,
+                is_supply: false,
+                is_parameter: true,
+                packed: PackedDims::Scalar,
+                net_type: NetType::None,
+                has_unpacked_dims: false,
+                dim_ranges: Vec::new(),
+            };
+            analyzer.declare_or_merge(pname, *prange, meta, false, true);
+        }
         for port in &pm.ports {
             let meta = DeclMeta {
                 direction: port.direction,
@@ -1586,8 +1735,12 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 packed: port.packed,
                 net_type: port.net_type,
                 has_unpacked_dims: port.has_unpacked_dims,
+                dim_ranges: Vec::new(),
             };
             analyzer.declare_or_merge(&port.name, port.range, meta, true, false);
+        }
+        for &(start, end) in &pm.port_dim_ranges {
+            analyzer.mark_reads_range(start, end);
         }
         analyzer
     }
@@ -1650,9 +1803,33 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         self.index.insert(name.to_string(), idx);
     }
 
+    fn push_scope(&mut self) {
+        self.scopes.push(HashSet::new());
+        self.scope_has_import.push(false);
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.scope_has_import.pop();
+    }
+
+    fn in_imported_scope(&self) -> bool {
+        self.scope_has_import.iter().any(|&imported| imported)
+    }
+
     fn declare_local(&mut self, name: &str) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string());
+        }
+    }
+
+    fn register_enum_members(&mut self, members: Vec<String>) {
+        for member in members {
+            if self.scopes.is_empty() {
+                self.known_names.insert(member);
+            } else {
+                self.declare_local(&member);
+            }
         }
     }
 
@@ -1691,7 +1868,70 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         self.mark_read(name);
     }
 
+    fn record_ref_if_trackable(&mut self, tok_idx: usize) {
+        let toks = self.toks;
+        if tok_idx >= toks.len() {
+            return;
+        }
+        let t = toks[tok_idx];
+        if !is_name(&t) || self.is_local(t.text) || self.in_imported_scope() {
+            return;
+        }
+        if tok_idx > 0 && toks[tok_idx - 1].text == "." {
+            return;
+        }
+        if tok_idx >= 2
+            && toks[tok_idx - 1].text == ":"
+            && toks[tok_idx - 2].text == ":"
+        {
+            return;
+        }
+        if tok_idx + 1 < toks.len() && matches!(toks[tok_idx + 1].text, "(" | "'") {
+            return;
+        }
+        if tok_idx + 2 < toks.len()
+            && toks[tok_idx + 1].text == ":"
+            && toks[tok_idx + 2].text == ":"
+        {
+            return;
+        }
+        if tok_idx + 2 < toks.len()
+            && toks[tok_idx + 1].text == "."
+            && is_name(&toks[tok_idx + 2])
+        {
+            return;
+        }
+        self.pending_refs
+            .push((t.text.to_string(), (t.start, t.end)));
+    }
+
     fn mark_reads_range(&mut self, start: usize, end: usize) {
+        let toks = self.toks;
+        let limit = end.min(toks.len());
+        let mut i = start;
+        while i < limit {
+            let t = toks[i];
+            if t.kind == TokenKind::MacroName
+                && i + 1 < limit
+                && toks[i + 1].text == "("
+            {
+                if let Some(close) = find_matching_bounded(toks, i + 1, "(", ")", limit) {
+                    self.mark_reads_range_no_undeclared(i + 2, close);
+                    i = close + 1;
+                    continue;
+                }
+                self.mark_reads_range_no_undeclared(i + 2, limit);
+                return;
+            }
+            if is_name(&t) {
+                self.mark_read(t.text);
+                self.record_ref_if_trackable(i);
+            }
+            i += 1;
+        }
+    }
+
+    fn mark_reads_range_no_undeclared(&mut self, start: usize, end: usize) {
         let toks = self.toks;
         let limit = end.min(toks.len());
         let mut i = start;
@@ -1704,7 +1944,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         }
     }
 
-    fn mark_all_names_both(&mut self, start: usize, end: usize) {
+    fn mark_both_range_no_undeclared(&mut self, start: usize, end: usize) {
         let toks = self.toks;
         let limit = end.min(toks.len());
         let mut i = start;
@@ -1717,14 +1957,53 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         }
     }
 
+    fn mark_all_names_both(&mut self, start: usize, end: usize) {
+        let toks = self.toks;
+        let limit = end.min(toks.len());
+        let mut i = start;
+        while i < limit {
+            let t = toks[i];
+            if t.kind == TokenKind::MacroName
+                && i + 1 < limit
+                && toks[i + 1].text == "("
+            {
+                if let Some(close) = find_matching_bounded(toks, i + 1, "(", ")", limit) {
+                    self.mark_both_range_no_undeclared(i + 2, close);
+                    i = close + 1;
+                    continue;
+                }
+                self.mark_both_range_no_undeclared(i + 2, limit);
+                return;
+            }
+            if is_name(&t) {
+                self.mark_both(t.text);
+                self.record_ref_if_trackable(i);
+            }
+            i += 1;
+        }
+    }
+
     fn mark_lvalue_range(&mut self, start: usize, end: usize) {
         let toks = self.toks;
         let limit = end.min(toks.len());
         let mut i = start;
         while i < limit {
             let t = toks[i];
+            if t.kind == TokenKind::MacroName
+                && i + 1 < limit
+                && toks[i + 1].text == "("
+            {
+                if let Some(close) = find_matching_bounded(toks, i + 1, "(", ")", limit) {
+                    self.mark_reads_range_no_undeclared(i + 2, close);
+                    i = close + 1;
+                    continue;
+                }
+                self.mark_reads_range_no_undeclared(i + 2, limit);
+                return;
+            }
             if is_name(&t) {
                 self.mark_drive(t.text);
+                self.record_ref_if_trackable(i);
                 i += 1;
                 loop {
                     if i < limit && toks[i].text == "[" {
@@ -1786,20 +2065,40 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         }
     }
 
+    fn scan_decl_widths(&mut self, meta: &DeclMeta) {
+        let ranges = meta.dim_ranges.clone();
+        for (s, e) in ranges {
+            self.mark_reads_range(s, e);
+        }
+    }
+
+    fn scan_declarator_widths(&mut self, decls: &[Declarator]) {
+        let ranges: Vec<(usize, usize)> = decls
+            .iter()
+            .flat_map(|d| d.dim_ranges.iter().copied())
+            .collect();
+        for (s, e) in ranges {
+            self.mark_reads_range(s, e);
+        }
+    }
+
     fn apply_module_decl(&mut self, decls: &[Declarator], meta: DeclMeta) {
         let toks = self.toks;
+        self.scan_decl_widths(&meta);
+        self.scan_declarator_widths(decls);
         for d in decls {
             let t = toks[d.name_idx];
-            let mut dmeta = meta;
+            let mut dmeta = meta.clone();
             if d.unpacked {
                 dmeta.packed = PackedDims::Unknown;
                 dmeta.has_unpacked_dims = true;
             }
+            let declared_port = dmeta.direction.is_some();
             self.declare_or_merge(
                 t.text,
                 (t.start, t.end),
                 dmeta,
-                dmeta.direction.is_some(),
+                declared_port,
                 d.init_range.is_some(),
             );
         }
@@ -1812,6 +2111,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
 
     fn apply_local_decl(&mut self, decls: &[Declarator]) {
         let toks = self.toks;
+        self.scan_declarator_widths(decls);
         for d in decls {
             let name = toks[d.name_idx].text;
             self.declare_local(name);
@@ -1848,7 +2148,36 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         let txt = toks[start].text;
         match txt {
             ";" | "generate" | "endgenerate" | "begin" | "end" | "else" => {
+                if (txt == "begin" || txt == "fork")
+                    && start + 2 < end
+                    && toks[start + 1].text == ":"
+                    && is_name(&toks[start + 2])
+                {
+                    self.known_names.insert(toks[start + 2].text.to_string());
+                }
                 *pos = start + 1;
+            }
+            "if" => {
+                *pos = self.parse_module_if(start, end, 0);
+            }
+            "unique" | "unique0" | "priority" => {
+                let next = skip_directives(toks, start + 1, end);
+                if next < end && toks[next].text == "if" {
+                    *pos = self.parse_module_if(next, end, 0);
+                } else {
+                    *pos = start + 1;
+                }
+            }
+            "import" => {
+                self.has_package_import = true;
+                let mut p = start + 1;
+                while p < end && toks[p].text != ";" {
+                    p += 1;
+                }
+                *pos = if p < end { p + 1 } else { end };
+            }
+            "typedef" => {
+                *pos = self.parse_typedef_item(start, end);
             }
             "function" => {
                 *pos = self.parse_function_or_task(start, end, false);
@@ -1856,11 +2185,22 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
             "task" => {
                 *pos = self.parse_function_or_task(start, end, true);
             }
+            "struct" | "union" | "enum" => {
+                if let Some((decls, next, meta, members)) =
+                    parse_inline_struct_enum_decl(toks, start, end)
+                {
+                    self.register_enum_members(members);
+                    self.apply_module_decl(&decls, meta);
+                    *pos = next.max(start + 1);
+                } else {
+                    *pos = start + 1;
+                }
+            }
             "always" | "always_ff" | "always_comb" | "always_latch" | "initial" | "final" => {
                 let mut p = start + 1;
-                self.scopes.push(HashSet::new());
+                self.push_scope();
                 self.parse_statement(&mut p, end, 0);
-                self.scopes.pop();
+                self.pop_scope();
                 *pos = if p > start { p } else { start + 1 };
             }
             "assign" => {
@@ -1882,9 +2222,9 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
             _ if toks[start].kind == TokenKind::MacroName => {
                 // Line-start/inline macro invocation at module-item level:
                 // conservatively treat identifier arguments as reads so
-                // VLS004 does not report them as unused.
+                // VLS004 does not report them as unused, without triggering VLS008.
                 let (expr_end, _) = scan_expr_raw(toks, start + 1, end, &[";"], true);
-                self.mark_reads_range(start + 1, expr_end);
+                self.mark_reads_range_no_undeclared(start + 1, expr_end);
                 *pos = if expr_end < end && toks[expr_end].text == ";" {
                     expr_end + 1
                 } else if expr_end > start {
@@ -1909,6 +2249,77 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 *pos = start + 1;
             }
         }
+    }
+
+    fn parse_typedef_item(&mut self, start: usize, end: usize) -> usize {
+        let toks = self.toks;
+        let mut p = start + 1;
+        let mut members = Vec::new();
+        while p < end && toks[p].text != ";" {
+            if toks[p].text == "{" {
+                if let Some(close) = find_matching_bounded(toks, p, "{", "}", end) {
+                    for seg in split_top_level_segments(toks, p + 1, close) {
+                        let seg = trim_segment_directives(toks, seg);
+                        if seg.start < seg.end && is_name(&toks[seg.start]) {
+                            members.push(toks[seg.start].text.to_string());
+                        }
+                    }
+                    p = close + 1;
+                    continue;
+                }
+            }
+            p += 1;
+        }
+        self.register_enum_members(members);
+        if p > start + 1 && is_name(&toks[p - 1]) {
+            let type_name = toks[p - 1].text.to_string();
+            if self.scopes.is_empty() {
+                self.known_names.insert(type_name);
+            } else {
+                self.declare_local(&type_name);
+            }
+        }
+        if p < end {
+            p + 1
+        } else {
+            end
+        }
+    }
+
+    fn parse_module_if(&mut self, if_idx: usize, end: usize, depth: usize) -> usize {
+        let toks = self.toks;
+        let mut p = if_idx + 1;
+        if p < end && toks[p].text == "(" {
+            if let Some(c) = find_matching_bounded(toks, p, "(", ")", end) {
+                self.mark_reads_range(p + 1, c);
+                p = c + 1;
+            } else {
+                return end;
+            }
+        }
+        self.push_scope();
+        self.parse_statement(&mut p, end, depth + 1);
+        self.pop_scope();
+        if p < end && toks[p].text == "else" {
+            p += 1;
+            if p < end {
+                let mut q = p;
+                if matches!(toks[q].text, "unique" | "unique0" | "priority")
+                    && q + 1 < end
+                    && toks[q + 1].text == "if"
+                {
+                    q += 1;
+                }
+                self.push_scope();
+                if q < end && toks[q].text == "if" {
+                    p = self.parse_module_if(q, end, depth + 1);
+                } else {
+                    self.parse_statement(&mut p, end, depth + 1);
+                }
+                self.pop_scope();
+            }
+        }
+        p
     }
 
     fn parse_assign_item(&mut self, start: usize, end: usize) -> usize {
@@ -2009,11 +2420,12 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         let inner_end = close;
         let segments = split_top_level_semicolons(toks, inner_start, inner_end);
 
-        self.scopes.push(HashSet::new());
+        self.push_scope();
         if let Some(&(is, ie)) = segments.first() {
             if is < ie {
                 if is_decl_start_keyword(toks[is].text) {
-                    let (decls, _, _, _) = parse_declaration(toks, is, ie);
+                    let (decls, _, _, meta) = parse_declaration(toks, is, ie);
+                    self.scan_decl_widths(&meta);
                     self.apply_local_decl(&decls);
                 } else {
                     self.parse_for_action(is, ie);
@@ -2033,7 +2445,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
 
         let mut body = close + 1;
         self.parse_statement(&mut body, end, depth + 1);
-        self.scopes.pop();
+        self.pop_scope();
         body.max(close + 1)
     }
 
@@ -2127,11 +2539,11 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 if p + 1 < end && toks[p].text == ":" {
                     p += 2;
                 }
-                self.scopes.push(HashSet::new());
+                self.push_scope();
                 while p < end {
                     let t = toks[p].text;
                     if t == "end" {
-                        p += 1;
+                        p = skip_end_label(toks, p + 1, end);
                         break;
                     }
                     if matches!(t, "endmodule" | "endfunction" | "endtask" | "endcase") {
@@ -2143,10 +2555,31 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                         p = before + 1;
                     }
                 }
-                self.scopes.pop();
+                self.pop_scope();
                 *pos = p;
             }
-            "end" | "endcase" | "else" => {
+            "end" => {
+                *pos = skip_end_label(toks, start + 1, end);
+            }
+            "endcase" | "else" => {
+                *pos = start + 1;
+            }
+            "import" => {
+                if self.scopes.is_empty() {
+                    self.has_package_import = true;
+                } else if let Some(flag) = self.scope_has_import.last_mut() {
+                    *flag = true;
+                }
+                let mut p = start + 1;
+                while p < end && toks[p].text != ";" {
+                    p += 1;
+                }
+                *pos = if p < end { p + 1 } else { end };
+            }
+            "typedef" => {
+                *pos = self.parse_typedef_item(start, end);
+            }
+            "generate" | "endgenerate" => {
                 *pos = start + 1;
             }
             "if" => {
@@ -2159,12 +2592,39 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                         p = end;
                     }
                 }
+                self.push_scope();
                 self.parse_statement(&mut p, end, depth + 1);
+                self.pop_scope();
                 if p < end && toks[p].text == "else" {
                     p += 1;
+                    self.push_scope();
                     self.parse_statement(&mut p, end, depth + 1);
+                    self.pop_scope();
                 }
                 *pos = p;
+            }
+            "unique" | "unique0" | "priority" => {
+                let next = skip_directives(toks, start + 1, end);
+                if next < end && matches!(toks[next].text, "if" | "case" | "casex" | "casez") {
+                    let mut p = next;
+                    self.parse_statement(&mut p, end, depth + 1);
+                    *pos = p.max(start + 1);
+                } else {
+                    *pos = start + 1;
+                }
+            }
+            "always" | "always_ff" | "always_comb" | "always_latch" | "initial" | "final" => {
+                let mut p = start + 1;
+                self.push_scope();
+                self.parse_statement(&mut p, end, depth + 1);
+                self.pop_scope();
+                *pos = if p > start { p } else { start + 1 };
+            }
+            "function" => {
+                *pos = self.parse_function_or_task(start, end, false);
+            }
+            "task" => {
+                *pos = self.parse_function_or_task(start, end, true);
             }
             "for" => {
                 *pos = self.parse_for(start, end, depth);
@@ -2253,13 +2713,31 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 *pos = self.parse_assignment_list(p, end);
             }
             _ => {
-                if is_decl_start_keyword(txt) {
-                    let (decls, next, _, _) = parse_declaration(toks, start, end);
+                if let Some((inst_idx, open_idx)) = detect_instantiation(toks, start, end) {
+                    *pos = self.parse_instantiation(start, inst_idx, open_idx, end);
+                } else if matches!(txt, "struct" | "union" | "enum") {
+                    if let Some((decls, next, meta, members)) =
+                        parse_inline_struct_enum_decl(toks, start, end)
+                    {
+                        self.register_enum_members(members);
+                        if self.scopes.is_empty() {
+                            self.apply_module_decl(&decls, meta);
+                        } else {
+                            self.scan_decl_widths(&meta);
+                            self.apply_local_decl(&decls);
+                        }
+                        *pos = next.max(start + 1);
+                    } else {
+                        *pos = start + 1;
+                    }
+                } else if is_decl_start_keyword(txt) {
+                    let (decls, next, _, meta) = parse_declaration(toks, start, end);
                     if self.scopes.is_empty() {
                         // Fallback: treat as module declaration if somehow
                         // reached outside a local procedural scope.
-                        self.apply_module_decl(&decls, DeclMeta::default());
+                        self.apply_module_decl(&decls, meta);
                     } else {
+                        self.scan_decl_widths(&meta);
                         self.apply_local_decl(&decls);
                     }
                     *pos = if next > start { next } else { start + 1 };
@@ -2269,6 +2747,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                     if self.scopes.is_empty() {
                         self.apply_module_decl(&decls, meta);
                     } else {
+                        self.scan_decl_widths(&meta);
                         self.apply_local_decl(&decls);
                     }
                     *pos = if next > start { next } else { start + 1 };
@@ -2338,10 +2817,11 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
             j += 1;
         }
 
-        self.scopes.push(HashSet::new());
+        self.push_scope();
         if let Some(idx) = fn_name_idx {
             let name = toks[idx].text;
             self.declare_local(name);
+            self.known_names.insert(name.to_string());
         }
         if let Some((as_, ae)) = ansi_args {
             let args = parse_port_list(toks, as_, ae);
@@ -2358,7 +2838,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 p = before + 1;
             }
         }
-        self.scopes.pop();
+        self.pop_scope();
         if end_kw_idx < end {
             end_kw_idx + 1
         } else {
@@ -2375,19 +2855,21 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
     ) -> usize {
         let toks = self.toks;
         let type_name = toks[type_idx].text.to_string();
+        self.scan_parameter_overrides(type_idx, inst_idx);
         let mut p = self.apply_instantiation_connections(&type_name, inst_idx, open_idx, end);
         // Comma-separated multiple instances of the same module type, e.g.
         // `sub u(.p(a), .q(w)), v(.p(w), .q(y));`.
+        p = skip_directives(toks, p, end);
         while p < end && toks[p].text == "," {
-            p += 1;
+            p = skip_directives(toks, p + 1, end);
             if p >= end || !is_name(&toks[p]) {
                 break;
             }
             let next_inst = p;
-            p += 1;
+            p = skip_directives(toks, p + 1, end);
             while p < end && toks[p].text == "[" {
                 match find_matching_bounded(toks, p, "[", "]", end) {
-                    Some(c) => p = c + 1,
+                    Some(c) => p = skip_directives(toks, c + 1, end),
                     None => {
                         p = end;
                         break;
@@ -2402,14 +2884,52 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                     next_open,
                     end,
                 );
+                p = skip_directives(toks, p, end);
             } else {
                 break;
             }
         }
+        p = skip_directives(toks, p, end);
         if p < end && toks[p].text == ";" {
             p += 1;
         }
         p
+    }
+
+    fn scan_parameter_overrides(&mut self, type_idx: usize, inst_idx: usize) {
+        let toks = self.toks;
+        let mut p = skip_directives(toks, type_idx + 1, inst_idx);
+        if p >= inst_idx || toks[p].text != "#" {
+            return;
+        }
+        p = skip_directives(toks, p + 1, inst_idx);
+        if p >= inst_idx || toks[p].text != "(" {
+            return;
+        }
+        let Some(close) = find_matching_bounded(toks, p, "(", ")", inst_idx) else {
+            return;
+        };
+        for seg in split_top_level_segments(toks, p + 1, close) {
+            let seg = trim_segment_directives(toks, seg);
+            if seg.start >= seg.end {
+                continue;
+            }
+            if toks[seg.start].text == "." {
+                let name_idx = skip_directives(toks, seg.start + 1, seg.end);
+                if name_idx < seg.end && is_name(&toks[name_idx]) {
+                    let after = skip_directives(toks, name_idx + 1, seg.end);
+                    if after < seg.end && toks[after].text == "(" {
+                        if let Some(end_paren) =
+                            find_matching_bounded(toks, after, "(", ")", seg.end)
+                        {
+                            self.mark_reads_range(after + 1, end_paren);
+                        }
+                    }
+                }
+            } else {
+                self.mark_reads_range(seg.start, seg.end);
+            }
+        }
     }
 
     fn apply_instantiation_connections(
@@ -2422,10 +2942,11 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
         let toks = self.toks;
         self.instantiated_modules.insert(type_name.to_string());
         let inst_name = toks[inst_idx].text.to_string();
+        self.known_names.insert(inst_name.clone());
         let inst_range = (toks[inst_idx].start, toks[inst_idx].end);
         let close = find_matching_bounded(toks, open_idx, "(", ")", end).unwrap_or(end);
-        let inner_start = open_idx + 1;
         let inner_end = close.min(end);
+        let inner_start = skip_directives(toks, open_idx + 1, inner_end);
         let named_mode = inner_start < inner_end && toks[inner_start].text == ".";
         let sig_opt = self.signatures.get(type_name).cloned();
 
@@ -2433,25 +2954,27 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
             let segments = split_top_level_segments(toks, inner_start, inner_end);
             let mut conns: Vec<NamedConn> = Vec::new();
             for seg in segments {
+                let seg = trim_segment_directives(toks, seg);
                 if seg.start >= seg.end {
                     continue;
                 }
                 if toks[seg.start].text != "." {
                     continue;
                 }
-                if seg.start + 1 < seg.end && toks[seg.start + 1].text == "*" {
+                let port_pos = skip_directives(toks, seg.start + 1, seg.end);
+                if port_pos < seg.end && toks[port_pos].text == "*" {
                     conns.push(NamedConn::Wildcard);
                     continue;
                 }
-                if seg.start + 1 < seg.end && is_name(&toks[seg.start + 1]) {
-                    let port_tok = seg.start + 1;
+                if port_pos < seg.end && is_name(&toks[port_pos]) {
+                    let port_tok = port_pos;
                     let port_name = toks[port_tok].text.to_string();
-                    let mut cursor = seg.start + 2;
+                    let mut cursor = skip_directives(toks, port_tok + 1, seg.end);
                     if cursor < seg.end && toks[cursor].text == "(" {
                         if let Some(pclose) =
                             find_matching_bounded(toks, cursor, "(", ")", seg.end)
                         {
-                            if cursor + 1 >= pclose {
+                            if skip_directives(toks, cursor + 1, pclose) >= pclose {
                                 conns.push(NamedConn::ExplicitEmpty {
                                     port_name,
                                     port_tok,
@@ -2465,7 +2988,7 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                             }
                             cursor = pclose + 1;
                         } else {
-                            let expr_start = cursor + 1;
+                            let expr_start = skip_directives(toks, cursor + 1, seg.end);
                             if expr_start >= seg.end {
                                 conns.push(NamedConn::ExplicitEmpty {
                                     port_name,
@@ -2498,13 +3021,34 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 for conn in conns {
                     match conn {
                         NamedConn::Wildcard => wildcard = true,
-                        NamedConn::Implicit { port_name, .. } => {
+                        NamedConn::Implicit {
+                            port_name,
+                            port_tok,
+                        } => {
                             if let Some(pidx) = ports.iter().position(|p| p.name == port_name) {
                                 mentioned[pidx] = true;
                                 let dir = ports[pidx].direction;
                                 self.apply_host_direction(&port_name, dir);
+                                if !self.is_local(&port_name) && !self.in_imported_scope() {
+                                    self.pending_refs.push((
+                                        port_name.clone(),
+                                        (toks[port_tok].start, toks[port_tok].end),
+                                    ));
+                                }
                             } else {
+                                self.issues.push(InstantiationIssue::UnknownPort {
+                                    range: (toks[port_tok].start, toks[port_tok].end),
+                                    instance: inst_name.clone(),
+                                    module_name: type_name.to_string(),
+                                    port_name: port_name.clone(),
+                                });
                                 self.apply_host_direction(&port_name, None);
+                                if !self.is_local(&port_name) && !self.in_imported_scope() {
+                                    self.pending_refs.push((
+                                        port_name.clone(),
+                                        (toks[port_tok].start, toks[port_tok].end),
+                                    ));
+                                }
                             }
                         }
                         NamedConn::ExplicitEmpty {
@@ -2513,16 +3057,23 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                         } => {
                             if let Some(pidx) = ports.iter().position(|p| p.name == port_name) {
                                 mentioned[pidx] = true;
+                                self.issues.push(InstantiationIssue::UnconnectedExplicit {
+                                    range: (toks[port_tok].start, toks[port_tok].end),
+                                    instance: inst_name.clone(),
+                                    port_name: Some(port_name),
+                                });
+                            } else {
+                                self.issues.push(InstantiationIssue::UnknownPort {
+                                    range: (toks[port_tok].start, toks[port_tok].end),
+                                    instance: inst_name.clone(),
+                                    module_name: type_name.to_string(),
+                                    port_name,
+                                });
                             }
-                            self.issues.push(InstantiationIssue::UnconnectedExplicit {
-                                range: (toks[port_tok].start, toks[port_tok].end),
-                                instance: inst_name.clone(),
-                                port_name: Some(port_name),
-                            });
                         }
                         NamedConn::ExplicitExpr {
                             port_name,
-                            port_tok: _,
+                            port_tok,
                             range,
                         } => {
                             let dir = if let Some(pidx) =
@@ -2531,6 +3082,12 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                                 mentioned[pidx] = true;
                                 ports[pidx].direction
                             } else {
+                                self.issues.push(InstantiationIssue::UnknownPort {
+                                    range: (toks[port_tok].start, toks[port_tok].end),
+                                    instance: inst_name.clone(),
+                                    module_name: type_name.to_string(),
+                                    port_name,
+                                });
                                 None
                             };
                             self.apply_connection_expr(dir, range.0, range.1);
@@ -2560,8 +3117,17 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 for conn in conns {
                     match conn {
                         NamedConn::Wildcard => wildcard = true,
-                        NamedConn::Implicit { port_name, .. } => {
+                        NamedConn::Implicit {
+                            port_name,
+                            port_tok,
+                        } => {
                             self.apply_host_direction(&port_name, None);
+                            if !self.is_local(&port_name) && !self.in_imported_scope() {
+                                self.pending_refs.push((
+                                    port_name.clone(),
+                                    (toks[port_tok].start, toks[port_tok].end),
+                                ));
+                            }
                         }
                         NamedConn::ExplicitEmpty {
                             port_name,
@@ -2587,11 +3153,14 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 }
             }
         } else {
-            let segments = if inner_start < inner_end {
+            let mut segments = if inner_start < inner_end {
                 split_top_level_segments(toks, inner_start, inner_end)
             } else {
                 Vec::new()
             };
+            for seg in &mut segments {
+                *seg = trim_segment_directives(toks, seg.clone());
+            }
             if let Some(sig) = sig_opt {
                 let ports = &sig.ports;
                 let n = ports.len();
@@ -2688,6 +3257,20 @@ impl<'t, 's> ModuleAnalyzer<'t, 's> {
                 sym.read = true;
             }
         }
+        if !self.has_package_import {
+            let mut seen_ranges: HashSet<(usize, usize)> = HashSet::new();
+            for (name, range) in &self.pending_refs {
+                if self.index.contains_key(name) || self.known_names.contains(name) {
+                    continue;
+                }
+                if seen_ranges.insert(*range) {
+                    self.undeclared_refs.push(UndeclaredRef {
+                        name: name.clone(),
+                        range: *range,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -2695,7 +3278,6 @@ enum NamedConn {
     Wildcard,
     Implicit {
         port_name: String,
-        #[allow(dead_code)]
         port_tok: usize,
     },
     ExplicitEmpty {
@@ -2728,23 +3310,27 @@ fn detect_instantiation(
     if pos >= end || !is_name(&toks[pos]) || is_decl_prefix_word(toks[pos].text) {
         return None;
     }
-    let mut j = pos + 1;
+    let mut j = skip_directives(toks, pos + 1, end);
     if j < end && toks[j].text == "#" {
-        j += 1;
+        j = skip_directives(toks, j + 1, end);
         if j < end && toks[j].text == "(" {
-            j = find_matching_bounded(toks, j, "(", ")", end)? + 1;
+            j = skip_directives(
+                toks,
+                find_matching_bounded(toks, j, "(", ")", end)? + 1,
+                end,
+            );
         } else if j < end {
-            j += 1;
+            j = skip_directives(toks, j + 1, end);
         }
     }
     if j >= end || !is_name(&toks[j]) {
         return None;
     }
     let inst_idx = j;
-    j += 1;
+    j = skip_directives(toks, j + 1, end);
     while j < end && toks[j].text == "[" {
         let c = find_matching_bounded(toks, j, "[", "]", end)?;
-        j = c + 1;
+        j = skip_directives(toks, c + 1, end);
     }
     if j < end && toks[j].text == "(" {
         Some((inst_idx, j))

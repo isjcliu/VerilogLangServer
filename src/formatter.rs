@@ -134,6 +134,952 @@ fn split_physical_lines(text: &str) -> Vec<PhysicalLine> {
     lines
 }
 
+fn is_comment_or_whitespace(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Whitespace
+            | TokenKind::Newline
+            | TokenKind::LineComment
+            | TokenKind::BlockComment { .. }
+    )
+}
+
+/// A `?` inside a based number literal (for example `4'b1???`) is a wildcard
+/// digit, not a ternary conditional operator. Only bytes to the left are
+/// examined so `a?1'b1` keeps its ternary question mark.
+fn is_number_wildcard_question(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.get(pos) != Some(&b'?') {
+        return false;
+    }
+    let is_body_byte = |b: u8| {
+        matches!(
+            b,
+            b'0'..=b'9'
+                | b'a'..=b'f'
+                | b'A'..=b'F'
+                | b'x'
+                | b'X'
+                | b'z'
+                | b'Z'
+                | b'?'
+                | b'_'
+        )
+    };
+    let has_base_prefix = |end: usize| -> bool {
+        if end == 0 {
+            return false;
+        }
+        let base_pos = end - 1;
+        if !matches!(
+            bytes[base_pos],
+            b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H'
+        ) {
+            return false;
+        }
+        let mut prefix_pos = base_pos;
+        if prefix_pos > 0 && matches!(bytes[prefix_pos - 1], b's' | b'S') {
+            prefix_pos -= 1;
+        }
+        prefix_pos > 0 && bytes[prefix_pos - 1] == b'\''
+    };
+
+    let mut prefix_end = pos;
+    loop {
+        let mut probe = prefix_end;
+        while probe > 0 && matches!(bytes[probe - 1], b' ' | b'\t') {
+            probe -= 1;
+        }
+        if has_base_prefix(probe) {
+            return true;
+        }
+        if prefix_end == 0 || !is_body_byte(bytes[prefix_end - 1]) {
+            return false;
+        }
+        prefix_end -= 1;
+    }
+}
+
+/// True for the trailing `?` of the SystemVerilog wildcard equality
+/// operators `==?` and `!=?`.
+fn is_wildcard_equality_question(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    if pos < 2 || bytes.get(pos) != Some(&b'?') {
+        return false;
+    }
+    (bytes[pos - 2] == b'=' && bytes[pos - 1] == b'=')
+        || (bytes[pos - 2] == b'!' && bytes[pos - 1] == b'=')
+}
+
+struct PreparedLines {
+    lines: Vec<PhysicalLine>,
+    line_tokens: Vec<Vec<Token>>,
+    preserve: Vec<bool>,
+    transform_protected: Vec<bool>,
+    has_code: Vec<bool>,
+    next_code_is_else: Vec<bool>,
+    next_code_starts_colon: Vec<bool>,
+    next_code_is_identifier: Vec<bool>,
+}
+
+fn prepare_lines(text: &str, tokens: &[Token]) -> PreparedLines {
+    let lines = split_physical_lines(text);
+    let count = lines.len();
+    let mut preserve = vec![false; count];
+    let mut transform_protected = vec![false; count];
+    let mut line_tokens: Vec<Vec<Token>> = vec![Vec::new(); count];
+
+    if count > 0 {
+        let mut line_idx = 0usize;
+        for tok in tokens {
+            if tok.kind == TokenKind::Newline {
+                continue;
+            }
+            while line_idx + 1 < count && lines[line_idx].end <= tok.start {
+                line_idx += 1;
+            }
+            let start_line = line_idx;
+            let mut end_line = start_line;
+            while end_line + 1 < count && lines[end_line + 1].start < tok.end {
+                end_line += 1;
+            }
+            match tok.kind {
+                TokenKind::DirectiveLine => {
+                    for p in start_line..=end_line {
+                        preserve[p] = true;
+                        transform_protected[p] = true;
+                    }
+                }
+                TokenKind::BlockComment { .. } | TokenKind::StringLiteral { .. } => {
+                    if end_line > start_line {
+                        for flag in preserve
+                            .iter_mut()
+                            .take(end_line + 1)
+                            .skip(start_line + 1)
+                        {
+                            *flag = true;
+                        }
+                    }
+                    line_tokens[start_line].push(*tok);
+                }
+                _ => line_tokens[start_line].push(*tok),
+            }
+            if end_line > start_line {
+                for flag in transform_protected
+                    .iter_mut()
+                    .take(end_line + 1)
+                    .skip(start_line)
+                {
+                    *flag = true;
+                }
+            }
+        }
+    }
+
+    let has_code: Vec<bool> = (0..count)
+        .map(|idx| {
+            line_tokens[idx]
+                .iter()
+                .any(|t| !is_comment_or_whitespace(t.kind))
+        })
+        .collect();
+
+    let mut next_code_is_else = vec![false; count];
+    let mut next_code_starts_colon = vec![false; count];
+    let mut next_code_is_identifier = vec![false; count];
+    let mut next_is_else = false;
+    let mut next_starts_colon = false;
+    let mut next_is_identifier = false;
+    for idx in (0..count).rev() {
+        if let Some(tok) = line_tokens[idx]
+            .iter()
+            .find(|t| !is_comment_or_whitespace(t.kind))
+        {
+            next_is_else = tok.kind == TokenKind::Keyword && tok.slice(text) == "else";
+            next_starts_colon = tok.slice(text) == ":";
+            next_is_identifier = matches!(
+                tok.kind,
+                TokenKind::Identifier | TokenKind::EscapedIdentifier
+            );
+        }
+        next_code_is_else[idx] = next_is_else;
+        next_code_starts_colon[idx] = next_starts_colon;
+        next_code_is_identifier[idx] = next_is_identifier;
+    }
+
+    PreparedLines {
+        lines,
+        line_tokens,
+        preserve,
+        transform_protected,
+        has_code,
+        next_code_is_else,
+        next_code_starts_colon,
+        next_code_is_identifier,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    /// An `if` statement whose `else` branch is still pending (or possible).
+    If,
+    /// A paired `else` branch; once its body completes the frame leaves the stack.
+    Else,
+    Loop,
+    Proc,
+    Do,
+    CaseItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingState {
+    /// Header condition parentheses are still open (no body indent yet).
+    HeaderCondition { depth: i32, saw_open: bool },
+    /// `always` event/delay control parentheses are still open.
+    HeaderControlParen { depth: i32 },
+    /// Just past an `always` keyword, before optional `@...`/`#...` control.
+    AlwaysStart,
+    /// Right after `@` in an `always` control.
+    AlwaysAt,
+    /// Right after `#` in an `always` delay control.
+    AlwaysHash,
+    /// Single-statement body expected (contributes one indent level).
+    AwaitBody,
+    /// Body is an explicit `begin ... end` block (no extra indent level).
+    LinkedBegin,
+    /// Body is a non-`begin` explicit block such as `case ... endcase`.
+    LinkedOther,
+    /// `if` body is complete; `else` may still follow at the same level.
+    AwaitingElse,
+    /// `do` body is complete; trailing `while (...);` still owns the frame.
+    DoAwaitWhile,
+    /// Parsing the parenthesized condition of a trailing `while (...);`.
+    DoTailParen { depth: i32 },
+}
+
+impl PendingState {
+    fn contribution(self) -> usize {
+        match self {
+            PendingState::AwaitBody
+            | PendingState::LinkedOther
+            | PendingState::AlwaysStart => 1,
+            _ => 0,
+        }
+    }
+}
+
+struct PendingFrame {
+    kind: PendingKind,
+    state: PendingState,
+    scope_blocks: usize,
+    linked_block_id: Option<usize>,
+}
+
+struct BlockEntry {
+    kind: BlockKind,
+    id: usize,
+}
+
+struct IndentScanner {
+    blocks: Vec<BlockEntry>,
+    pending: Vec<PendingFrame>,
+    next_block_id: usize,
+    /// Delimiter depths at each unmatched ternary `?`, paired with later `:`.
+    ternary_stack: Vec<(i32, i32, i32)>,
+    expr_paren_depth: i32,
+    expr_bracket_depth: i32,
+    expr_brace_depth: i32,
+    /// Set after an explicit block closer to ignore a following `: <label>`.
+    await_end_label_colon: bool,
+    /// Consumes the single identifier token after an end-label `:`.
+    consume_end_label_token: bool,
+}
+
+impl IndentScanner {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            pending: Vec::new(),
+            next_block_id: 0,
+            ternary_stack: Vec::new(),
+            expr_paren_depth: 0,
+            expr_bracket_depth: 0,
+            expr_brace_depth: 0,
+            await_end_label_colon: false,
+            consume_end_label_token: false,
+        }
+    }
+
+    fn current_depth(&self) -> usize {
+        self.blocks.len()
+            + self
+                .pending
+                .iter()
+                .map(|frame| frame.state.contribution())
+                .sum::<usize>()
+    }
+
+    fn has_unclosed_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
+    fn comment_line_depth(
+        &mut self,
+        next_code_is_else: bool,
+        next_code_starts_colon: bool,
+        next_code_is_identifier: bool,
+    ) -> usize {
+        let keeps_end_label = (self.await_end_label_colon && next_code_starts_colon)
+            || (self.consume_end_label_token && next_code_is_identifier);
+        if !next_code_is_else && !keeps_end_label {
+            self.drop_awaiting_else();
+        }
+        self.current_depth()
+    }
+
+    fn process_code_line(&mut self, toks: &[Token], text: &str) -> Result<usize, ()> {
+        let sig: Vec<Token> = toks
+            .iter()
+            .copied()
+            .filter(|tok| !is_comment_or_whitespace(tok.kind))
+            .collect();
+        let first_is_else = sig.first().is_some_and(|tok| {
+            tok.kind == TokenKind::Keyword && tok.slice(text) == "else"
+        });
+        let first_starts_colon = sig
+            .first()
+            .is_some_and(|tok| tok.slice(text) == ":");
+        let first_is_identifier = sig.first().is_some_and(|tok| {
+            matches!(
+                tok.kind,
+                TokenKind::Identifier | TokenKind::EscapedIdentifier
+            )
+        });
+        let keeps_end_label = (self.await_end_label_colon && first_starts_colon)
+            || (self.consume_end_label_token && first_is_identifier);
+        if !first_is_else && !keeps_end_label {
+            self.drop_awaiting_else();
+        }
+        self.prune_stale_for_leading_closer(&sig, text);
+        let depth = self.compute_line_depth(&sig, text)?;
+        let branch_label = self.analyze_ternary_line(&sig, text);
+        self.scan_tokens(&sig, text)?;
+
+        if matches!(self.blocks.last().map(|entry| entry.kind), Some(BlockKind::Case))
+            && branch_label
+        {
+            self.pending.push(PendingFrame {
+                kind: PendingKind::CaseItem,
+                state: PendingState::AwaitBody,
+                scope_blocks: self.blocks.len(),
+                linked_block_id: None,
+            });
+        }
+        Ok(depth)
+    }
+
+    fn prune_stale_for_leading_closer(&mut self, sig: &[Token], text: &str) {
+        let Some(first) = sig.first() else {
+            return;
+        };
+        if first.kind != TokenKind::Keyword {
+            return;
+        }
+        let Some(BlockAction::Close(kind)) = classify_block_keyword(first.slice(text)) else {
+            return;
+        };
+        let Some(top_block) = self.blocks.last() else {
+            return;
+        };
+        if top_block.kind != kind {
+            return;
+        }
+        let closing_id = top_block.id;
+        let closing_level = self.blocks.len();
+        while let Some(frame) = self.pending.last() {
+            if frame.linked_block_id == Some(closing_id) {
+                break;
+            }
+            if frame.scope_blocks >= closing_level {
+                self.pending.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn compute_line_depth(&self, sig: &[Token], text: &str) -> Result<usize, ()> {
+        let mut leading_closers = 0usize;
+        let mut seen_non_closer = false;
+        for tok in sig {
+            let action = if tok.kind == TokenKind::Keyword {
+                classify_block_keyword(tok.slice(text))
+            } else {
+                None
+            };
+            match action {
+                Some(BlockAction::Close(_)) => {
+                    if !seen_non_closer {
+                        leading_closers += 1;
+                    }
+                }
+                Some(BlockAction::Open(_)) => {
+                    seen_non_closer = true;
+                }
+                None => {
+                    seen_non_closer = true;
+                }
+            }
+        }
+
+        let mut depth = self.current_depth().checked_sub(leading_closers).ok_or(())?;
+        let starts_with_begin = sig.first().is_some_and(|tok| {
+            tok.kind == TokenKind::Keyword && tok.slice(text) == "begin"
+        });
+        if starts_with_begin {
+            if let Some(top) = self.pending.last() {
+                if matches!(top.state, PendingState::AwaitBody | PendingState::AlwaysStart) {
+                    depth = depth.checked_sub(1).ok_or(())?;
+                }
+            }
+        }
+        Ok(depth)
+    }
+
+    fn open_block(&mut self, kind: BlockKind) {
+        let id = self.next_block_id;
+        self.next_block_id += 1;
+        if matches!(kind, BlockKind::Begin | BlockKind::Case)
+            && matches!(
+                self.pending.last().map(|frame| frame.state),
+                Some(PendingState::AwaitBody)
+            )
+        {
+            if let Some(frame) = self.pending.last_mut() {
+                frame.linked_block_id = Some(id);
+                frame.state = if kind == BlockKind::Begin {
+                    PendingState::LinkedBegin
+                } else {
+                    PendingState::LinkedOther
+                };
+            }
+        }
+        self.blocks.push(BlockEntry { kind, id });
+    }
+
+    fn close_block(&mut self, kind: BlockKind) -> Result<(), ()> {
+        let Some(top_block) = self.blocks.last() else {
+            return Err(());
+        };
+        if top_block.kind != kind {
+            return Err(());
+        }
+        let closing_id = top_block.id;
+        let closing_level = self.blocks.len();
+
+        // Incomplete single-statement headers created inside this block do
+        // not leak across the block boundary.
+        while let Some(frame) = self.pending.last() {
+            if frame.linked_block_id == Some(closing_id) {
+                break;
+            }
+            if frame.scope_blocks >= closing_level {
+                self.pending.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(frame) = self.pending.last() {
+            if frame.linked_block_id == Some(closing_id) {
+                self.finish_frame_body();
+            }
+        }
+        self.blocks.pop();
+        Ok(())
+    }
+
+    fn finish_frame_body(&mut self) {
+        loop {
+            let Some(top) = self.pending.last() else {
+                return;
+            };
+            match top.kind {
+                PendingKind::If => {
+                    if let Some(frame) = self.pending.last_mut() {
+                        frame.state = PendingState::AwaitingElse;
+                        frame.linked_block_id = None;
+                    }
+                    return;
+                }
+                PendingKind::Do => {
+                    if let Some(frame) = self.pending.last_mut() {
+                        frame.state = PendingState::DoAwaitWhile;
+                        frame.linked_block_id = None;
+                    }
+                    return;
+                }
+                PendingKind::Else
+                | PendingKind::Loop
+                | PendingKind::Proc
+                | PendingKind::CaseItem => {
+                    self.pending.pop();
+                    if !matches!(
+                        self.pending.last().map(|frame| frame.state),
+                        Some(PendingState::AwaitBody)
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_do_tail(&mut self) {
+        if matches!(
+            self.pending.last().map(|frame| frame.kind),
+            Some(PendingKind::Do)
+        ) {
+            self.pending.pop();
+        }
+        if matches!(
+            self.pending.last().map(|frame| frame.state),
+            Some(PendingState::AwaitBody)
+        ) {
+            self.finish_frame_body();
+        }
+    }
+
+    fn drop_awaiting_else(&mut self) {
+        loop {
+            if !matches!(
+                self.pending.last().map(|frame| frame.state),
+                Some(PendingState::AwaitingElse)
+            ) {
+                break;
+            }
+            self.pending.pop();
+            if matches!(
+                self.pending.last().map(|frame| frame.state),
+                Some(PendingState::AwaitBody)
+            ) {
+                self.finish_frame_body();
+            }
+        }
+    }
+
+    fn analyze_ternary_line(&mut self, sig: &[Token], text: &str) -> bool {
+        let mut branch_label = false;
+        let mut after_block_close = self.await_end_label_colon;
+        for (idx, tok) in sig.iter().enumerate() {
+            let slice = tok.slice(text);
+            let is_last = idx + 1 == sig.len();
+            let is_keyword = tok.kind == TokenKind::Keyword;
+            if is_keyword
+                && matches!(classify_block_keyword(slice), Some(BlockAction::Close(_)))
+            {
+                self.ternary_stack.clear();
+                self.expr_paren_depth = 0;
+                self.expr_bracket_depth = 0;
+                self.expr_brace_depth = 0;
+                after_block_close = true;
+                branch_label = false;
+                continue;
+            }
+            if after_block_close {
+                after_block_close = false;
+                if slice == ":" {
+                    branch_label = false;
+                    continue;
+                }
+            }
+            match slice {
+                "(" => self.expr_paren_depth += 1,
+                ")" => self.expr_paren_depth = (self.expr_paren_depth - 1).max(0),
+                "[" => self.expr_bracket_depth += 1,
+                "]" => self.expr_bracket_depth = (self.expr_bracket_depth - 1).max(0),
+                "{" => self.expr_brace_depth += 1,
+                "}" => self.expr_brace_depth = (self.expr_brace_depth - 1).max(0),
+                "?" if !is_number_wildcard_question(text, tok.start)
+                    && !is_wildcard_equality_question(text, tok.start)
+                    && !(idx + 1 < sig.len()
+                        && matches!(sig[idx + 1].slice(text), ":" | ",")) =>
+                {
+                    self.ternary_stack.push((
+                        self.expr_paren_depth,
+                        self.expr_bracket_depth,
+                        self.expr_brace_depth,
+                    ));
+                }
+                ";" => {
+                    self.ternary_stack.clear();
+                    self.expr_paren_depth = 0;
+                    self.expr_bracket_depth = 0;
+                    self.expr_brace_depth = 0;
+                    branch_label = false;
+                }
+                ":" => {
+                    let prev_double = idx > 0
+                        && sig[idx - 1].slice(text) == ":"
+                        && sig[idx - 1].end == tok.start;
+                    let next_double = idx + 1 < sig.len()
+                        && sig[idx + 1].slice(text) == ":"
+                        && tok.end == sig[idx + 1].start;
+                    let prev_is_begin_label = idx > 0
+                        && sig[idx - 1].kind == TokenKind::Keyword
+                        && sig[idx - 1].slice(text) == "begin";
+                    if !prev_double && !next_double && !prev_is_begin_label {
+                        let depths = (
+                            self.expr_paren_depth,
+                            self.expr_bracket_depth,
+                            self.expr_brace_depth,
+                        );
+                        if self.ternary_stack.last().copied() == Some(depths) {
+                            self.ternary_stack.pop();
+                        } else if self.ternary_stack.is_empty()
+                            && is_last
+                            && depths == (0, 0, 0)
+                        {
+                            branch_label = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        branch_label
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn scan_tokens(&mut self, sig: &[Token], text: &str) -> Result<(), ()> {
+        let mut i = 0usize;
+        while i < sig.len() {
+            let tok = sig[i];
+            let slice = tok.slice(text);
+            let is_kw = tok.kind == TokenKind::Keyword;
+
+            if self.consume_end_label_token {
+                self.consume_end_label_token = false;
+                if matches!(
+                    tok.kind,
+                    TokenKind::Identifier | TokenKind::EscapedIdentifier
+                ) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if self.await_end_label_colon {
+                self.await_end_label_colon = false;
+                if slice == ":" {
+                    self.consume_end_label_token = true;
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Always headers must move to the body state before a following
+            // explicit block is linked as that body.
+            if matches!(
+                self.pending.last().map(|frame| frame.state),
+                Some(PendingState::AlwaysStart)
+            ) {
+                if slice == "@" {
+                    if let Some(frame) = self.pending.last_mut() {
+                        frame.state = PendingState::AlwaysAt;
+                    }
+                    i += 1;
+                    continue;
+                } else if slice == "#" {
+                    if let Some(frame) = self.pending.last_mut() {
+                        frame.state = PendingState::AlwaysHash;
+                    }
+                    i += 1;
+                    continue;
+                } else if let Some(frame) = self.pending.last_mut() {
+                    frame.state = PendingState::AwaitBody;
+                }
+                // Reprocess the token as the start of the body.
+                continue;
+            }
+
+            // Explicit block keywords always participate in block-stack
+            // validation, even inside a control-flow header being scanned.
+            let block_action = if is_kw {
+                classify_block_keyword(slice)
+            } else {
+                None
+            };
+            if let Some(action) = block_action {
+                match action {
+                    BlockAction::Open(kind) => self.open_block(kind),
+                    BlockAction::Close(kind) => {
+                        self.close_block(kind)?;
+                        self.await_end_label_colon = true;
+                        self.consume_end_label_token = false;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            if let Some(state) = self.pending.last().map(|frame| frame.state) {
+                match state {
+                    PendingState::HeaderCondition { depth, saw_open } => {
+                        if slice == "(" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::HeaderCondition {
+                                    depth: depth + 1,
+                                    saw_open: true,
+                                };
+                            }
+                        } else if slice == ")" && saw_open {
+                            let new_depth = depth - 1;
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = if new_depth <= 0 {
+                                    PendingState::AwaitBody
+                                } else {
+                                    PendingState::HeaderCondition {
+                                        depth: new_depth,
+                                        saw_open,
+                                    }
+                                };
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    PendingState::HeaderControlParen { depth } => {
+                        if slice == "(" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::HeaderControlParen {
+                                    depth: depth + 1,
+                                };
+                            }
+                        } else if slice == ")" {
+                            let new_depth = depth - 1;
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = if new_depth <= 0 {
+                                    PendingState::AwaitBody
+                                } else {
+                                    PendingState::HeaderControlParen {
+                                        depth: new_depth,
+                                    }
+                                };
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    PendingState::DoTailParen { depth } => {
+                        if slice == "(" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::DoTailParen { depth: depth + 1 };
+                            }
+                        } else if slice == ")" {
+                            let new_depth = (depth - 1).max(0);
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::DoTailParen { depth: new_depth };
+                            }
+                        } else if slice == ";" && depth <= 0 {
+                            self.finish_do_tail();
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    PendingState::AlwaysAt => {
+                        if slice == "*" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::AwaitBody;
+                            }
+                        } else if slice == "(" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::HeaderControlParen { depth: 1 };
+                            }
+                        } else if let Some(frame) = self.pending.last_mut() {
+                            frame.state = PendingState::AwaitBody;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    PendingState::AlwaysHash => {
+                        if slice == "(" {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::HeaderControlParen { depth: 1 };
+                            }
+                        } else if let Some(frame) = self.pending.last_mut() {
+                            frame.state = PendingState::AwaitBody;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let is_else = is_kw && slice == "else";
+            if !is_else
+                && matches!(
+                    self.pending.last().map(|frame| frame.state),
+                    Some(PendingState::AwaitingElse)
+                )
+            {
+                self.drop_awaiting_else();
+            }
+
+            if is_kw {
+                match slice {
+                    "if" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::If,
+                            state: PendingState::HeaderCondition {
+                                depth: 0,
+                                saw_open: false,
+                            },
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "else" => {
+                        let next_is_if = i + 1 < sig.len()
+                            && sig[i + 1].kind == TokenKind::Keyword
+                            && sig[i + 1].slice(text) == "if";
+                        if matches!(
+                            self.pending.last().map(|frame| frame.state),
+                            Some(PendingState::AwaitingElse)
+                        ) {
+                            if let Some(frame) = self.pending.last_mut() {
+                                if next_is_if {
+                                    frame.kind = PendingKind::If;
+                                    frame.state = PendingState::HeaderCondition {
+                                        depth: 0,
+                                        saw_open: false,
+                                    };
+                                } else {
+                                    frame.kind = PendingKind::Else;
+                                    frame.state = PendingState::AwaitBody;
+                                }
+                                frame.linked_block_id = None;
+                            }
+                        } else {
+                            self.pending.push(PendingFrame {
+                                kind: if next_is_if {
+                                    PendingKind::If
+                                } else {
+                                    PendingKind::Else
+                                },
+                                state: if next_is_if {
+                                    PendingState::HeaderCondition {
+                                        depth: 0,
+                                        saw_open: false,
+                                    }
+                                } else {
+                                    PendingState::AwaitBody
+                                },
+                                scope_blocks: self.blocks.len(),
+                                linked_block_id: None,
+                            });
+                        }
+                        i += if next_is_if { 2 } else { 1 };
+                        continue;
+                    }
+                    "for" | "foreach" | "repeat" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::Loop,
+                            state: PendingState::HeaderCondition {
+                                depth: 0,
+                                saw_open: false,
+                            },
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "while" => {
+                        if matches!(
+                            self.pending.last().map(|frame| frame.state),
+                            Some(PendingState::DoAwaitWhile)
+                        ) {
+                            if let Some(frame) = self.pending.last_mut() {
+                                frame.state = PendingState::DoTailParen { depth: 0 };
+                            }
+                        } else {
+                            self.pending.push(PendingFrame {
+                                kind: PendingKind::Loop,
+                                state: PendingState::HeaderCondition {
+                                    depth: 0,
+                                    saw_open: false,
+                                },
+                                scope_blocks: self.blocks.len(),
+                                linked_block_id: None,
+                            });
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    "forever" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::Loop,
+                            state: PendingState::AwaitBody,
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "do" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::Do,
+                            state: PendingState::AwaitBody,
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "always" | "always_comb" | "always_ff" | "always_latch" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::Proc,
+                            state: PendingState::AlwaysStart,
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "initial" | "final" => {
+                        self.pending.push(PendingFrame {
+                            kind: PendingKind::Proc,
+                            state: PendingState::AwaitBody,
+                            scope_blocks: self.blocks.len(),
+                            linked_block_id: None,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    "unique" | "unique0" | "priority" => {
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            if slice == ";"
+                && matches!(
+                    self.pending.last().map(|frame| frame.state),
+                    Some(PendingState::AwaitBody)
+                )
+            {
+                self.finish_frame_body();
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 /// Tri-state outcome of a formatting attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatStatus {
@@ -223,56 +1169,21 @@ pub fn format_text_detailed(text: &str, dialect: Dialect, config: FormatConfig) 
         }
     }
 
-    let lines = split_physical_lines(text);
-    let mut preserve = vec![false; lines.len()];
-    let mut line_tokens: Vec<Vec<&Token>> = vec![Vec::new(); lines.len()];
+    let (work_text_owned, _) = split_instantiation_ports(text, &tokens);
+    let work_text = work_text_owned.as_deref().unwrap_or(text);
+    let work_tokens = if work_text_owned.is_some() {
+        lex(work_text, dialect)
+    } else {
+        tokens
+    };
 
-    // Map tokens to physical lines and mark protected lines.
-    let mut line_idx = 0usize;
-    for tok in &tokens {
-        if tok.kind == TokenKind::Newline {
-            continue;
-        }
-        // Advance line_idx to the line containing tok.start
-        while line_idx + 1 < lines.len() && lines[line_idx].end <= tok.start {
-            line_idx += 1;
-        }
-        let start_line = line_idx;
+    let prepared = prepare_lines(work_text, &work_tokens);
+    let mut scanner = IndentScanner::new();
+    let mut output = String::with_capacity(work_text.len() + 64);
 
-        // Find last line touched by this token (tok.end is exclusive)
-        let mut end_line = start_line;
-        while end_line + 1 < lines.len() && lines[end_line + 1].start < tok.end {
-            end_line += 1;
-        }
-
-        match tok.kind {
-            TokenKind::DirectiveLine => {
-                // Protect the directive line and all its backslash continuation lines.
-                for p in &mut preserve[start_line..=end_line] {
-                    *p = true;
-                }
-            }
-            TokenKind::BlockComment { .. } | TokenKind::StringLiteral { .. } => {
-                // Any continuation line that starts inside a multiline comment or string is preserved.
-                if end_line > start_line {
-                    for p in &mut preserve[(start_line + 1)..=end_line] {
-                        *p = true;
-                    }
-                }
-                line_tokens[start_line].push(tok);
-            }
-            _ => {
-                line_tokens[start_line].push(tok);
-            }
-        }
-    }
-
-    let mut stack: Vec<BlockKind> = Vec::new();
-    let mut output = String::with_capacity(text.len() + 64);
-
-    for (idx, line) in lines.iter().enumerate() {
-        let content = &text[line.start..line.content_end];
-        let ending = &text[line.content_end..line.end];
+    for (idx, line) in prepared.lines.iter().enumerate() {
+        let content = &work_text[line.start..line.content_end];
+        let ending = &work_text[line.content_end..line.end];
 
         // Empty or whitespace-only line -> preserve verbatim
         let first_non_ws = content
@@ -284,76 +1195,23 @@ pub fn format_text_detailed(text: &str, dialect: Dialect, config: FormatConfig) 
             continue;
         };
 
-        // Check if this line is a comment-only line
-        let toks = &line_tokens[idx];
-        let has_code_token = toks.iter().any(|t| {
-            !matches!(
-                t.kind,
-                TokenKind::Whitespace
-                    | TokenKind::Newline
-                    | TokenKind::LineComment
-                    | TokenKind::BlockComment { .. }
-            )
-        });
-
-        if !has_code_token {
+        if !prepared.has_code[idx] {
             // Comment-only line (or directive/continuation line) -> preserve verbatim
             output.push_str(content);
             output.push_str(ending);
             continue;
         }
 
-        let depth_before = stack.len();
-        let mut leading_closers = 0usize;
-        let mut seen_non_closer = false;
+        let Ok(line_depth) = scanner.process_code_line(&prepared.line_tokens[idx], work_text) else {
+            return FormatResult::aborted(text);
+        };
 
-        for tok in toks {
-            if matches!(
-                tok.kind,
-                TokenKind::Whitespace
-                    | TokenKind::Newline
-                    | TokenKind::LineComment
-                    | TokenKind::BlockComment { .. }
-            ) {
-                continue;
-            }
-
-            let action = if tok.kind == TokenKind::Keyword {
-                classify_block_keyword(tok.slice(text))
-            } else {
-                None
-            };
-
-            match action {
-                Some(BlockAction::Close(kind)) => {
-                    if !seen_non_closer {
-                        leading_closers += 1;
-                    }
-                    if stack.pop() != Some(kind) {
-                        // Unbalanced or mismatched block -> abort entire document
-                        return FormatResult::aborted(text);
-                    }
-                }
-                Some(BlockAction::Open(kind)) => {
-                    seen_non_closer = true;
-                    stack.push(kind);
-                }
-                None => {
-                    seen_non_closer = true;
-                }
-            }
-        }
-
-        if preserve[idx] {
+        if prepared.preserve[idx] {
             output.push_str(content);
             output.push_str(ending);
             continue;
         }
 
-        let Some(line_depth) = depth_before.checked_sub(leading_closers) else {
-            // More closing keywords than open blocks -> abort entire document
-            return FormatResult::aborted(text);
-        };
         if config.use_tabs {
             for _ in 0..line_depth {
                 output.push('\t');
@@ -369,7 +1227,7 @@ pub fn format_text_detailed(text: &str, dialect: Dialect, config: FormatConfig) 
     }
 
     // Any unclosed block at EOF -> abort entire document
-    if !stack.is_empty() {
+    if scanner.has_unclosed_blocks() {
         return FormatResult::aborted(text);
     }
 
@@ -534,73 +1392,32 @@ pub fn format_text_detailed_extended(
         }
     }
 
-    let lines = split_physical_lines(text);
-    let mut preserve = vec![false; lines.len()];
-    let mut transform_protected = vec![false; lines.len()];
-    let mut line_tokens: Vec<Vec<Token>> = vec![Vec::new(); lines.len()];
+    let (work_text_owned, _) = split_instantiation_ports(text, &tokens);
+    let work_text = work_text_owned.as_deref().unwrap_or(text);
+    let work_tokens = if work_text_owned.is_some() {
+        lex(work_text, dialect)
+    } else {
+        tokens
+    };
 
-    let mut line_idx = 0usize;
-    for tok in &tokens {
-        if tok.kind == TokenKind::Newline {
-            continue;
-        }
-        while line_idx + 1 < lines.len() && lines[line_idx].end <= tok.start {
-            line_idx += 1;
-        }
-        let start_line = line_idx;
-        let mut end_line = start_line;
-        while end_line + 1 < lines.len() && lines[end_line + 1].start < tok.end {
-            end_line += 1;
-        }
+    let PreparedLines {
+        lines,
+        line_tokens,
+        preserve,
+        mut transform_protected,
+        has_code,
+        next_code_is_else,
+        next_code_starts_colon,
+        next_code_is_identifier,
+    } = prepare_lines(work_text, &work_tokens);
+    mark_multiline_attributes(&work_tokens, work_text, &lines, &mut transform_protected);
 
-        match tok.kind {
-            TokenKind::DirectiveLine => {
-                for p in start_line..=end_line {
-                    preserve[p] = true;
-                    transform_protected[p] = true;
-                }
-            }
-            TokenKind::BlockComment { .. } | TokenKind::StringLiteral { .. } => {
-                if end_line > start_line {
-                    for p in (start_line + 1)..=end_line {
-                        preserve[p] = true;
-                        transform_protected[p] = true;
-                    }
-                }
-                line_tokens[start_line].push(*tok);
-            }
-            _ => line_tokens[start_line].push(*tok),
-        }
-        if end_line > start_line {
-            for p in &mut transform_protected[start_line..=end_line] {
-                *p = true;
-            }
-        }
-    }
-    mark_multiline_attributes(&tokens, text, &lines, &mut transform_protected);
-
-    let has_code: Vec<bool> = lines
-        .iter()
-        .enumerate()
-        .map(|(idx, _)| {
-            line_tokens[idx].iter().any(|t| {
-                !matches!(
-                    t.kind,
-                    TokenKind::Whitespace
-                        | TokenKind::Newline
-                        | TokenKind::LineComment
-                        | TokenKind::BlockComment { .. }
-                )
-            })
-        })
-        .collect();
-
-    let mut stack: Vec<BlockKind> = Vec::new();
+    let mut scanner = IndentScanner::new();
     let mut indented: Vec<String> = Vec::with_capacity(lines.len());
     let mut line_depths: Vec<Option<usize>> = vec![None; lines.len()];
 
     for (idx, line) in lines.iter().enumerate() {
-        let content = &text[line.start..line.content_end];
+        let content = &work_text[line.start..line.content_end];
         let first_non_ws = content
             .bytes()
             .position(|b| b != b' ' && b != b'\t');
@@ -616,7 +1433,11 @@ pub fn format_text_detailed_extended(
                 && !transform_protected[idx]
                 && is_single_line_comment_only(&line_tokens[idx], line)
             {
-                let depth = stack.len();
+                let depth = scanner.comment_line_depth(
+                    next_code_is_else[idx],
+                    next_code_starts_colon[idx],
+                    next_code_is_identifier[idx],
+                );
                 line_depths[idx] = Some(depth);
                 let mut out_line = String::with_capacity(content.len() + 8);
                 push_indent(&mut out_line, depth, config);
@@ -628,44 +1449,7 @@ pub fn format_text_detailed_extended(
             continue;
         }
 
-        let depth_before = stack.len();
-        let mut leading_closers = 0usize;
-        let mut seen_non_closer = false;
-        for tok in &line_tokens[idx] {
-            if matches!(
-                tok.kind,
-                TokenKind::Whitespace
-                    | TokenKind::Newline
-                    | TokenKind::LineComment
-                    | TokenKind::BlockComment { .. }
-            ) {
-                continue;
-            }
-            let action = if tok.kind == TokenKind::Keyword {
-                classify_block_keyword(tok.slice(text))
-            } else {
-                None
-            };
-            match action {
-                Some(BlockAction::Close(kind)) => {
-                    if !seen_non_closer {
-                        leading_closers += 1;
-                    }
-                    if stack.pop() != Some(kind) {
-                        return FormatResult::aborted(text);
-                    }
-                }
-                Some(BlockAction::Open(kind)) => {
-                    seen_non_closer = true;
-                    stack.push(kind);
-                }
-                None => {
-                    seen_non_closer = true;
-                }
-            }
-        }
-
-        let Some(line_depth) = depth_before.checked_sub(leading_closers) else {
+        let Ok(line_depth) = scanner.process_code_line(&line_tokens[idx], work_text) else {
             return FormatResult::aborted(text);
         };
         line_depths[idx] = Some(line_depth);
@@ -681,7 +1465,7 @@ pub fn format_text_detailed_extended(
         indented.push(out_line);
     }
 
-    if !stack.is_empty() {
+    if scanner.has_unclosed_blocks() {
         return FormatResult::aborted(text);
     }
 
@@ -719,10 +1503,10 @@ pub fn format_text_detailed_extended(
         );
     }
 
-    let mut output = String::with_capacity(text.len() + 64);
+    let mut output = String::with_capacity(work_text.len() + 64);
     for (idx, line) in lines.iter().enumerate() {
         output.push_str(&indented[idx]);
-        output.push_str(&text[line.content_end..line.end]);
+        output.push_str(&work_text[line.content_end..line.end]);
     }
 
     if output == text {
@@ -1070,11 +1854,23 @@ pub fn format_range_extended(
     }
 
     let new_lines = split_physical_lines(&result.formatted);
-    if new_lines.len() != orig_lines.len() {
-        return Vec::new();
-    }
-    let new_start = new_lines[start_line].start;
-    let new_end = new_lines[end_line].content_end;
+    let (new_start_line, new_end_line) = if new_lines.len() == orig_lines.len() {
+        (start_line, end_line)
+    } else {
+        let orig_tokens = lex(text, dialect);
+        let (_, line_map) = split_instantiation_ports(text, &orig_tokens);
+        if line_map.len() != orig_lines.len() {
+            return Vec::new();
+        }
+        let ns = line_map[start_line].0;
+        let ne = line_map[end_line].1;
+        if ns >= new_lines.len() || ne >= new_lines.len() || ns > ne {
+            return Vec::new();
+        }
+        (ns, ne)
+    };
+    let new_start = new_lines[new_start_line].start;
+    let new_end = new_lines[new_end_line].content_end;
     let new_text = result.formatted[new_start..new_end].to_string();
 
     let orig_start = orig_lines[start_line].start;
@@ -1789,6 +2585,295 @@ impl PortContextScanner {
         }
         ctx_at_start
     }
+}
+
+/// Split module instantiation port lists that have 2+ port connections on the
+/// same physical line into one port per line.
+///
+/// Returns `(Some(new_text), orig_line_to_new_range)` when any split occurred,
+/// or `(None, empty)` when no changes are needed.
+fn split_instantiation_ports(
+    text: &str,
+    tokens: &[Token],
+) -> (Option<String>, Vec<(usize, usize)>) {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+
+    // Locate all top-level module instantiation port lists `( ... )`.
+    let mut stack: Vec<PortCtx> = Vec::new();
+    let mut pending = InstancePending::None;
+    let mut header_active = false;
+    let mut header_seen_name = false;
+    let mut header_ports_opened = false;
+    let mut bracket_depth: i32 = 0;
+    let mut prev_hash = false;
+    let mut after_inst_close = false;
+    let mut in_func_task_header = false;
+    let mut open_inst_paren: Option<usize> = None;
+    let mut inst_ranges: Vec<(usize, usize)> = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(
+            tok.kind,
+            TokenKind::Whitespace
+                | TokenKind::Newline
+                | TokenKind::LineComment
+                | TokenKind::BlockComment { .. }
+                | TokenKind::DirectiveLine
+                | TokenKind::MacroName
+                | TokenKind::StringLiteral { .. }
+        ) {
+            continue;
+        }
+        let s = tok.slice(text);
+        let is_hash = s == "#";
+        let is_ident = matches!(tok.kind, TokenKind::Identifier | TokenKind::EscapedIdentifier);
+        let is_keyword = tok.kind == TokenKind::Keyword;
+
+        if in_func_task_header {
+            if s == ";" {
+                in_func_task_header = false;
+                prev_hash = false;
+            }
+            continue;
+        }
+        if is_keyword && matches!(s, "function" | "task") && stack.is_empty() {
+            in_func_task_header = true;
+            pending = InstancePending::None;
+            prev_hash = false;
+            after_inst_close = false;
+            continue;
+        }
+
+        if s == "[" {
+            bracket_depth += 1;
+            prev_hash = false;
+            continue;
+        }
+        if s == "]" {
+            bracket_depth -= 1;
+            prev_hash = false;
+            continue;
+        }
+        if s == ")" {
+            if let Some(popped) = stack.pop() {
+                if popped == PortCtx::InstancePorts && stack.is_empty() {
+                    if let Some(open_idx) = open_inst_paren.take() {
+                        inst_ranges.push((open_idx, idx));
+                    }
+                    after_inst_close = true;
+                }
+            }
+            prev_hash = false;
+            continue;
+        }
+        if s == "(" {
+            after_inst_close = false;
+            let ctx = if !stack.is_empty() || prev_hash {
+                PortCtx::Other
+            } else if header_active && header_seen_name && !header_ports_opened {
+                header_ports_opened = true;
+                PortCtx::ModulePorts
+            } else if !header_active && pending == InstancePending::SawTypeName {
+                pending = InstancePending::None;
+                open_inst_paren = Some(idx);
+                PortCtx::InstancePorts
+            } else {
+                pending = InstancePending::None;
+                PortCtx::Other
+            };
+            stack.push(ctx);
+            prev_hash = false;
+            continue;
+        }
+
+        if is_keyword && (s == "module" || s == "macromodule") && stack.is_empty() {
+            header_active = true;
+            header_seen_name = false;
+            header_ports_opened = false;
+            pending = InstancePending::None;
+            prev_hash = false;
+            after_inst_close = false;
+            continue;
+        }
+
+        if header_active {
+            if !header_seen_name && is_ident {
+                header_seen_name = true;
+            }
+            if s == ";" && stack.is_empty() {
+                header_active = false;
+                pending = InstancePending::None;
+            }
+            prev_hash = is_hash;
+            continue;
+        }
+
+        if stack.is_empty() && bracket_depth == 0 {
+            if after_inst_close {
+                after_inst_close = false;
+                if s == "," {
+                    pending = InstancePending::SawType;
+                    prev_hash = false;
+                    continue;
+                }
+            }
+            if s == ";" || s == "," || is_keyword {
+                pending = InstancePending::None;
+            } else if is_ident && !prev_hash {
+                pending = match pending {
+                    InstancePending::None => InstancePending::SawType,
+                    InstancePending::SawType => InstancePending::SawTypeName,
+                    InstancePending::SawTypeName => InstancePending::SawType,
+                };
+            } else if !is_hash {
+                pending = InstancePending::None;
+            }
+        }
+        prev_hash = is_hash;
+    }
+
+    // Collect byte replacements `(start, end, replacement)` for port lists that
+    // have >= 2 items with at least two items sharing a physical line.
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    for (open_idx, close_idx) in inst_ranges {
+        // Safety: skip if any directive line sits inside the port list.
+        if tokens[open_idx + 1..close_idx]
+            .iter()
+            .any(|t| t.kind == TokenKind::DirectiveLine)
+        {
+            continue;
+        }
+
+        // Split into top-level comma-separated items: (first_sig_tok, last_sig_tok, trailing_comma_tok)
+        let mut items: Vec<(Option<usize>, Option<usize>, Option<usize>)> = Vec::new();
+        let mut cur_first: Option<usize> = None;
+        let mut cur_last: Option<usize> = None;
+        let mut paren_d = 0i32;
+        let mut brack_d = 0i32;
+        let mut brace_d = 0i32;
+
+        for (ti, tok) in tokens.iter().enumerate().take(close_idx).skip(open_idx + 1) {
+            if matches!(
+                tok.kind,
+                TokenKind::Whitespace
+                    | TokenKind::Newline
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment { .. }
+            ) {
+                continue;
+            }
+            let s = tok.slice(text);
+            if paren_d == 0 && brack_d == 0 && brace_d == 0 && s == "," {
+                items.push((cur_first, cur_last, Some(ti)));
+                cur_first = None;
+                cur_last = None;
+                continue;
+            }
+            if cur_first.is_none() {
+                cur_first = Some(ti);
+            }
+            cur_last = Some(ti);
+            match s {
+                "(" => paren_d += 1,
+                ")" => paren_d -= 1,
+                "[" => brack_d += 1,
+                "]" => brack_d -= 1,
+                "{" => brace_d += 1,
+                "}" => brace_d -= 1,
+                _ => {}
+            }
+        }
+        if cur_first.is_some() {
+            items.push((cur_first, cur_last, None));
+        }
+
+        if items.len() < 2 {
+            continue;
+        }
+
+        // Check if any two adjacent items are on the same physical line.
+        let mut has_same_line_pair = false;
+        for w in items.windows(2) {
+            if let (Some(comma_idx), Some(next_first)) = (w[0].2, w[1].0) {
+                let between = &text[tokens[comma_idx].end..tokens[next_first].start];
+                if !between.contains('\n') {
+                    has_same_line_pair = true;
+                    break;
+                }
+            }
+        }
+        if !has_same_line_pair {
+            continue;
+        }
+
+        // 1) If first item is on the same line as `(`, break right after `(`.
+        if let Some(first_idx) = items[0].0 {
+            let between = &text[tokens[open_idx].end..tokens[first_idx].start];
+            if !between.contains('\n') && between.bytes().all(|b| b == b' ' || b == b'\t') {
+                edits.push((tokens[open_idx].end, tokens[first_idx].start));
+            }
+        }
+
+        // 2) Break after every comma whose next item is on the same line.
+        for w in items.windows(2) {
+            if let (Some(comma_idx), Some(next_first)) = (w[0].2, w[1].0) {
+                let between = &text[tokens[comma_idx].end..tokens[next_first].start];
+                if !between.contains('\n') {
+                    // Trim horizontal whitespace immediately before next_first.
+                    let mut trim_start = tokens[next_first].start;
+                    let bytes = text.as_bytes();
+                    while trim_start > tokens[comma_idx].end
+                        && matches!(bytes[trim_start - 1], b' ' | b'\t')
+                    {
+                        trim_start -= 1;
+                    }
+                    edits.push((trim_start, tokens[next_first].start));
+                }
+            }
+        }
+
+        // 3) If last item is on the same line as `)`, break right before `)`.
+        if let Some(last_idx) = items.last().and_then(|it| it.1) {
+            let between = &text[tokens[last_idx].end..tokens[close_idx].start];
+            if !between.contains('\n') && between.bytes().all(|b| b == b' ' || b == b'\t') {
+                edits.push((tokens[last_idx].end, tokens[close_idx].start));
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return (None, Vec::new());
+    }
+
+    edits.sort_by_key(|&(s, e)| (s, e));
+    edits.dedup();
+
+    // Build split string and map each original physical line to `(new_start, new_end)`.
+    let orig_lines = split_physical_lines(text);
+    let mut line_map: Vec<(usize, usize)> = Vec::with_capacity(orig_lines.len());
+    let mut out = String::with_capacity(text.len() + edits.len() * 2);
+    let mut edit_cursor = 0usize;
+    let mut new_line_idx = 0usize;
+
+    for orig in &orig_lines {
+        let new_start = new_line_idx;
+        let mut pos = orig.start;
+        while edit_cursor < edits.len() && edits[edit_cursor].0 <= orig.content_end {
+            let (es, ee) = edits[edit_cursor];
+            if es >= pos && ee <= orig.content_end {
+                out.push_str(&text[pos..es]);
+                out.push_str(eol);
+                new_line_idx += 1;
+                pos = ee;
+            }
+            edit_cursor += 1;
+        }
+        out.push_str(&text[pos..orig.end]);
+        line_map.push((new_start, new_line_idx));
+        new_line_idx += 1;
+    }
+
+    (Some(out), line_map)
 }
 
 fn compute_port_contexts(

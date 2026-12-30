@@ -403,31 +403,37 @@ fn looks_like_type_use(toks: &[SigToken<'_>], idx: usize) -> bool {
 
 fn looks_like_instance_type(toks: &[SigToken<'_>], idx: usize) -> bool {
     let n = toks.len();
-    let mut j = idx + 1;
+    let skip_directives = |mut k: usize| -> usize {
+        while k < n && toks[k].kind == TokenKind::DirectiveLine {
+            k += 1;
+        }
+        k
+    };
+    let mut j = skip_directives(idx + 1);
     if j >= n {
         return false;
     }
     if toks[j].text == "#" {
-        j += 1;
+        j = skip_directives(j + 1);
         if j >= n {
             return false;
         }
         if toks[j].text == "(" {
             match find_matching_token(toks, j, "(", ")") {
-                Some(close) => j = close + 1,
+                Some(close) => j = skip_directives(close + 1),
                 None => return false,
             }
         } else {
-            j += 1;
+            j = skip_directives(j + 1);
         }
     }
     if j >= n || !is_name_token(&toks[j]) {
         return false;
     }
-    j += 1;
-    if j < n && toks[j].text == "[" {
+    j = skip_directives(j + 1);
+    while j < n && toks[j].text == "[" {
         match find_matching_token(toks, j, "[", "]") {
-            Some(close) => j = close + 1,
+            Some(close) => j = skip_directives(close + 1),
             None => return false,
         }
     }

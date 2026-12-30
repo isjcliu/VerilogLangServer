@@ -7,19 +7,20 @@ use lsp_types::notification::{
     PublishDiagnostics,
 };
 use lsp_types::request::{
-    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest,
-    Initialize, PrepareRenameRequest, RangeFormatting, References, Rename, Request as _,
-    SemanticTokensFullRequest, Shutdown, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting,
+    GotoDefinition, HoverRequest, Initialize, InlayHintRequest, PrepareRenameRequest,
+    RangeFormatting, References, Rename, Request as _, SemanticTokensFullRequest, Shutdown,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CompletionOptions, CompletionResponse, Diagnostic,
-    DocumentSymbolParams, GotoDefinitionParams, HoverParams, HoverProviderCapability,
-    InitializeParams, InitializeResult, OneOf, PositionEncodingKind, PublishDiagnosticsParams,
-    ReferenceParams, RenameOptions, RenameParams, SemanticTokens, SemanticTokensFullOptions,
-    SemanticTokensOptions, SemanticTokensResult, SemanticTokensServerCapabilities,
-    ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    WorkspaceEdit, WorkspaceSymbolParams,
+    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability, GotoDefinitionParams,
+    HoverParams, HoverProviderCapability, InitializeParams, InitializeResult, InlayHintParams,
+    OneOf, PositionEncodingKind, PublishDiagnosticsParams, ReferenceParams, RenameOptions,
+    RenameParams, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
+    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
+    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, WorkspaceEdit, WorkspaceSymbolParams,
 };
 
 use crate::completion::{
@@ -30,7 +31,9 @@ use crate::config::{
 };
 use crate::dialect::Dialect;
 use crate::diagnostics::diagnostics_with_workspace;
+use crate::folding::folding_ranges;
 use crate::formatter::{format_document_extended, format_range_extended};
+use crate::inlay_hints::inlay_hints;
 use crate::navigation::{
     definition, document_symbols, hover, references, workspace_symbols, NavCache, OpenDocInput,
 };
@@ -111,6 +114,8 @@ pub fn server_capabilities() -> ServerCapabilities {
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_range_formatting_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
@@ -750,6 +755,64 @@ fn handle_request(
             let dialect = persisted.effective_dialect(doc.auto_dialect);
             let edits = format_range_extended(&doc.text, dialect, cfg, params.range);
             send_result(connection, req.id, edits)?;
+        }
+        FoldingRangeRequest::METHOD => {
+            let params: FoldingRangeParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid foldingRange params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Vec::<lsp_types::FoldingRange>::new())?;
+                return Ok(());
+            };
+            let persisted = load_persisted_config(&state.config_path);
+            let dialect = persisted.effective_dialect(doc.auto_dialect);
+            let ranges = folding_ranges(&doc.text, dialect);
+            send_result(connection, req.id, ranges)?;
+        }
+        InlayHintRequest::METHOD => {
+            let params: InlayHintParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(
+                        connection,
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        format!("Invalid inlayHint params: {e}"),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let key = uri_to_key(&params.text_document.uri)
+                .unwrap_or_else(|| params.text_document.uri.as_str().to_string());
+            if !state.docs.contains_key(&key) {
+                send_result(connection, req.id, Vec::<lsp_types::InlayHint>::new())?;
+                return Ok(());
+            }
+            let persisted = load_persisted_config(&state.config_path);
+            sync_workspace_for_request(connection, state, &persisted)?;
+            let Some(doc) = state.docs.get(&key) else {
+                send_result(connection, req.id, Vec::<lsp_types::InlayHint>::new())?;
+                return Ok(());
+            };
+            let dialect = persisted.effective_dialect(doc.auto_dialect);
+            let hints = inlay_hints(
+                &doc.text,
+                dialect,
+                params.range,
+                state.workspace_table.trusted_map(),
+            );
+            send_result(connection, req.id, hints)?;
         }
         DocumentSymbolRequest::METHOD => {
             let params: DocumentSymbolParams = match serde_json::from_value(req.params) {

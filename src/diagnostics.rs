@@ -20,6 +20,8 @@ pub const VLS003: &str = "VLS003";
 pub const VLS004: &str = "VLS004";
 pub const VLS005: &str = "VLS005";
 pub const VLS006: &str = "VLS006";
+pub const VLS007: &str = "VLS007";
+pub const VLS008: &str = "VLS008";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
@@ -205,6 +207,7 @@ pub fn diagnostics_with_workspace(
         }
         collect_signal_diagnostics(module, &mut drafts);
         collect_instantiation_diagnostics(module, &mut drafts);
+        collect_undeclared_diagnostics(module, &mut drafts);
     }
 
     let mut result: Vec<Diagnostic> = drafts
@@ -343,7 +346,35 @@ fn collect_instantiation_diagnostics(module: &ModuleAnalysis, drafts: &mut Vec<D
                     range.1,
                 ));
             }
+            InstantiationIssue::UnknownPort {
+                range,
+                instance,
+                module_name,
+                port_name,
+            } => {
+                drafts.push(draft(
+                    VLS007,
+                    DiagnosticSeverity::ERROR,
+                    format!(
+                        "Instance '{instance}': port '{port_name}' does not exist on module '{module_name}'"
+                    ),
+                    range.0,
+                    range.1,
+                ));
+            }
         }
+    }
+}
+
+fn collect_undeclared_diagnostics(module: &ModuleAnalysis, drafts: &mut Vec<Draft>) {
+    for u in &module.undeclared_refs {
+        drafts.push(draft(
+            VLS008,
+            DiagnosticSeverity::ERROR,
+            format!("Undeclared signal or port '{}'", u.name),
+            u.range.0,
+            u.range.1,
+        ));
     }
 }
 
